@@ -38,7 +38,8 @@ pub struct Sim {
     damage_left: Vec<u32>,
     pub lifecycle: Lifecycle,
     pub frame: u64,
-    friction: f32,
+    /// Precomputed `pow(1 - friction_factor, dt*60)` applied to velocity each step.
+    pub friction: f32,
     pub seed: u64,
 }
 

@@ -18,7 +18,7 @@ cargo build --release                                  # headless; no viewer dep
 ./target/release/particle-brain run --config configs/example.json --seed 42 \
     --frames 1200 --mode morphology --screenshots --video 30
 ./target/release/particle-brain template > my_config.json   # print a full config template
-cargo test --release                                   # determinism + force-model invariants
+cargo test --release                                   # unit (determinism, force model) + integration (known-config -> expected-after-N-steps)
 ```
 
 > **Toolchain note:** if `rustc`/`cargo` report "missing manifest in toolchain", the rustup shim is
@@ -157,7 +157,16 @@ main (CLI).
 | # | Scope | Status | How to verify |
 |---|-------|--------|---------------|
 | M0 | Repo scaffold (Cargo.toml, modules) | done | `cargo check` clean |
-| M1 | Core sim headless: config, rng, particle, matrix, positions, spatial, physics, brain, lifecycle + run command + determinism test | done | `cargo test --release` (3 pass); `run --seed N --frames F` writes a data dir; same seed -> same `final_hash` |
+| M1 | Core sim headless: config, rng, particle, matrix, positions, spatial, physics, brain, lifecycle + run command + determinism test | done | `cargo test --release` (9 pass: 3 unit + 6 integration); `run --seed N --frames F` writes a data dir; same seed -> same `final_hash` |
+
+### Integration tests (`tests/integration.rs`)
+
+Each starts from a fully-specified config and asserts the state after N steps:
+- `isolated_particle_decays_and_drifts` - lone particle matches closed-form friction-decay + `x += v*dt`.
+- `two_body_attraction_single_step` / `two_body_repulsion_single_step` - hand-computed matrix force, sign, and `dt*60` normalization; symmetry about center.
+- `inside_min_radius_is_repulsive` - the exclusion core repels even under an attractive rule.
+- `four_corner_square_preserves_90deg_symmetry` - identical central-force square stays 90-degree rotationally symmetric over 20 steps (and actually shrinks).
+- `full_pipeline_golden_hash_30_frames` - exact FNV-1a state hash after 30 frames of a brain-active config; a regression lock on the whole deterministic pipeline.
 | M2 | Data output (full + morphology, gzip, manifest, telemetry CSV) + analysis helper | done | inspect `<out>/manifest.json`, `state_*.pbz`, `telemetry.csv`; `python3 scripts/analyze.py <out>` parses + plots |
 | M3 | Video/screenshot (ffmpeg pipe; PNG) | done | `run --screenshots --video 30` -> `screenshots/*.png` + valid `video.mp4` (`ffprobe`) |
 | M4 | TGUI viewer behind `viewer` feature | not started | `cargo run --features viewer`; live canvas + transport/controls; reuse `render::render_rgba` |

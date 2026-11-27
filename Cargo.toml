@@ -1,0 +1,38 @@
+[package]
+name = "particle-brain"
+version = "0.1.0"
+edition = "2021"
+description = "Particle Life + per-brain neural networks: deterministic Rust port of the SandboxScience GPU particle-brain, built for agent-driven experiments (headless run, data capture, video, TGUI viewer)."
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+rayon = "1"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Optional interactive viewer (GTK/wgpu via TGUI). Off by default so headless
+# builds are fast and need no GPU/display.
+tgui = { version = "0.1.8", optional = true }
+
+[features]
+default = []
+viewer = ["dep:tgui"]
+
+[[bin]]
+name = "particle-brain"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Keep debug builds reasonably fast too (the sim is the hot path).
+[profile.dev]
+opt-level = 2
+codegen-units = 4

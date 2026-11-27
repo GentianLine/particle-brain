@@ -35,7 +35,8 @@ pub struct Sim {
     pub brain: BrainLayer,
     pub rng: Rng,
     pub neuron_health: Vec<f32>,
-    damage_left: Vec<u32>,
+    /// Remaining damaged ticks per motor (experiments::maybe_damage; re-uploaded to the GPU on change).
+    pub damage_left: Vec<u32>,
     pub lifecycle: Lifecycle,
     pub frame: u64,
     /// Precomputed `pow(1 - friction_factor, dt*60)` applied to velocity each step.
@@ -122,7 +123,7 @@ impl Sim {
     }
 
     /// Map integer type -> particle index for the unique specials (brains/neurons/sense).
-    fn build_type_to_idx(&self) -> Vec<i32> {
+    pub fn build_type_to_idx(&self) -> Vec<i32> {
         let mut map = vec![-1i32; self.bands.total_types() as usize];
         for (i, p) in self.particles.iter().enumerate() {
             let t = p.type_u32() as usize;

@@ -213,7 +213,7 @@ fn inside_min_radius_is_repulsive() {
 // ---------------------------------------------------------------------------
 #[test]
 fn four_corner_square_preserves_90deg_symmetry() {
-    let mut c = matter_only(5, 4, 1);
+    let c = matter_only(5, 4, 1);
     let mut sim = Sim::new(c.clone());
 
     // side=40 (dist 40), diagonal ~56.6; both inside [min_r,max_r]=[10,70] -> real forces.
@@ -259,7 +259,11 @@ fn four_corner_square_preserves_90deg_symmetry() {
 /// FNV-1a hash of the full state (particles + genome + owners) after 30 frames of the config
 /// below. Locked to the current deterministic pipeline; change only with a deliberate, reviewed
 /// physics/brain change (then re-run `cargo test` and update this value).
-const GOLDEN_HASH_30F: u64 = 4_262_783_532_902_796_303;
+// Regenerated after the GPU-fidelity pass (matrix force restricted to matter-matter +
+// special-feels-matter, cohesion close-range repel sign, local-B gate/falloff by
+// neuronRadius on post-force velocity, sight hasHeading gate, numMatterApprox excluding
+// specials). Re-run `cargo run --example regen_golden` after any intentional physics change.
+const GOLDEN_HASH_30F: u64 = 9_553_934_040_230_055_689;
 
 #[test]
 fn full_pipeline_golden_hash_30_frames() {

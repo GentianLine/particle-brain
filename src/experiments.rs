@@ -6,12 +6,13 @@ use crate::rng::Rng;
 
 /// Drift (spec section 6): every `drift_interval` frames add centered Gaussian noise
 /// (sigma = drift_strength) to the matter x matter sub-matter block (numTypes^2 cells).
-pub fn maybe_drift(frame: u64, cfg: &Config, matrix: &mut InteractionMatrix, rng: &mut Rng) {
+/// Returns true when drift was applied (the caller re-uploads the matrix to the GPU).
+pub fn maybe_drift(frame: u64, cfg: &Config, matrix: &mut InteractionMatrix, rng: &mut Rng) -> bool {
     if !cfg.drift_enabled || cfg.drift_interval == 0 {
-        return;
+        return false;
     }
     if frame % (cfg.drift_interval as u64) != 0 {
-        return;
+        return false;
     }
     let nt = cfg.num_types as usize;
     for a in 0..nt {
@@ -22,6 +23,7 @@ pub fn maybe_drift(frame: u64, cfg: &Config, matrix: &mut InteractionMatrix, rng
             matrix.rule[k] = matrix.rule[k].clamp(-1.0, 1.0);
         }
     }
+    true
 }
 
 /// Damage (spec section 6): per frame, with probability `neuron_damage_probability`, damage

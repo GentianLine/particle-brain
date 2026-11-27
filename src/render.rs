@@ -44,7 +44,13 @@ impl Sim {
 
     /// Render the current state to an RGBA buffer. Returns (bytes, width, height).
     pub fn render_rgba(&self) -> (Vec<u8>, u32, u32) {
-        let scale = self.render_scale();
+        self.render_rgba_scaled(self.render_scale())
+    }
+
+    /// Render at an explicit pixels-per-sim-unit scale. The headless pipeline uses
+    /// `render_scale()`; the viewer passes a smaller value to keep per-frame PNG
+    /// encoding cheap.
+    pub fn render_rgba_scaled(&self, scale: f32) -> (Vec<u8>, u32, u32) {
         // Round up to even so the buffer is always valid for libx264 yuv420p video.
         let w = (((self.cfg.sim_width * scale).round().max(1.0) as u32) + 1) & !1;
         let h = (((self.cfg.sim_height * scale).round().max(1.0) as u32) + 1) & !1;
@@ -141,5 +147,21 @@ impl Sim {
         let img = RgbaImage::from_raw(w, h, rgba).expect("render buffer size mismatch");
         img.save(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         Ok(())
+    }
+
+    /// Render the current state at `scale` and encode it as PNG bytes in memory.
+    /// Returns (png_bytes, width, height). Used by the live viewer (M4).
+    pub fn render_png_bytes(&self, scale: f32) -> (Vec<u8>, u32, u32) {
+        let (rgba, w, h) = self.render_rgba_scaled(scale);
+        let img = RgbaImage::from_raw(w, h, rgba).expect("render buffer size mismatch");
+        let mut buf = Vec::new();
+        {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            img.write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("PNG encode failed");
+            let _ = cursor.flush();
+        }
+        (buf, w, h)
     }
 }

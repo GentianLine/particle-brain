@@ -22,8 +22,22 @@ struct Cli {
 enum Cmd {
     /// Run the simulation headless and write data files.
     Run(RunArgs),
+    /// Open the live TGUI viewer (requires the `viewer` feature).
+    #[cfg(feature = "viewer")]
+    View(ViewArgs),
     /// Print a config template to stdout (useful for agents to start from).
     Template,
+}
+
+#[cfg(feature = "viewer")]
+#[derive(Parser)]
+struct ViewArgs {
+    /// Path to a JSON config file. Omit to use built-in defaults.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Random seed. Omit to pick one at runtime (non-reproducible).
+    #[arg(long)]
+    seed: Option<u64>,
 }
 
 #[derive(Parser)]
@@ -52,6 +66,10 @@ struct RunArgs {
     /// Record an MP4 video (via ffmpeg) at the given fps. `--video` alone uses 30 fps.
     #[arg(long, num_args = 0..=1, default_missing_value = "30")]
     video: Option<u32>,
+    /// Run the per-frame hot path on the GPU (requires building with `--features gpu`).
+    /// The CPU keeps low-frequency work (drift/damage/capture/lifecycle) + data writing.
+    #[arg(long)]
+    gpu: bool,
 }
 
 fn load_config(path: &Option<PathBuf>) -> Result<Config, String> {
@@ -81,6 +99,11 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Run(args) => {
+            #[cfg(not(feature = "gpu"))]
+            if args.gpu {
+                return Err("the --gpu flag requires building with `cargo build --features gpu`".to_string());
+            }
+
             let mut cfg = load_config(&args.config)?;
             if let Some(s) = args.seed {
                 cfg.seed = Some(s);
@@ -124,8 +147,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => None,
             };
 
+            // M-G4: optional GPU orchestrator. The single Sim still owns init + all
+            // low-frequency work (drift/damage/capture/lifecycle) and is kept in sync, so
+            // data writing / screenshots / video read it unchanged; only the per-frame hot
+            // path moves to the GPU.
+            #[cfg(feature = "gpu")]
+            let gpu_run: Option<particle_brain::gpu::GpuRun> = if args.gpu {
+                Some(particle_brain::gpu::GpuRun::new(&sim).map_err(|e| format!("gpu init: {}", e))?)
+            } else {
+                None
+            };
+
             let frames = cfg.frames;
-            sim.run(frames, &mut |s: &Sim, idx: u32| {
+            let mut on_sample = |s: &Sim, idx: u32| {
                 writer.sample(s);
                 if args.screenshots {
                     let _ = std::fs::create_dir_all(&shot_dir);
@@ -139,7 +173,35 @@ fn run(cli: Cli) -> Result<(), String> {
                         eprintln!("video frame {}: {}", idx, e);
                     }
                 }
-            }, args.verbose_every);
+            };
+
+            #[cfg(feature = "gpu")]
+            {
+                if let Some(mut gpu_run) = gpu_run {
+                    eprintln!("particle-brain: GPU backend: {}", gpu_run.ctx.adapter_name);
+                    let mut sample_idx = 0u32;
+                    for _ in 0..frames {
+                        // Sample BEFORE stepping, exactly like `Sim::run`.
+                        if sim.frame % sim.cfg.sampling_interval.max(1) as u64 == 0 {
+                            on_sample(&sim, sample_idx);
+                            sample_idx += 1;
+                        }
+                        gpu_run.step_frame(&mut sim).map_err(|e| format!("gpu frame {}: {}", sim.frame, e))?;
+                        if args.verbose_every > 0 && sim.frame % args.verbose_every as u64 == 0 {
+                            eprintln!(
+                                "frame {}  alive_brains={}  matter={}",
+                                sim.frame,
+                                sim.brain.alive_count(),
+                                sim.matter_count()
+                            );
+                        }
+                    }
+                } else {
+                    sim.run(frames, &mut on_sample, args.verbose_every);
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            sim.run(frames, &mut on_sample, args.verbose_every);
 
             if let Some(v) = video {
                 v.finish().map_err(|e| format!("finalize video: {}", e))?;
@@ -154,6 +216,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 sim.state_hash()
             );
             Ok(())
+        }
+        #[cfg(feature = "viewer")]
+        Cmd::View(args) => {
+            let mut cfg = load_config(&args.config)?;
+            if let Some(s) = args.seed {
+                cfg.seed = Some(s);
+            }
+            eprintln!(
+                "particle-brain: viewer seed={:?} particles={} brains={}",
+                cfg.seed, cfg.num_particles, cfg.num_brains
+            );
+            particle_brain::viewer::run_viewer(cfg)
+                .map_err(|e| format!("viewer: {}", e))
         }
     }
 }

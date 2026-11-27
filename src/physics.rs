@@ -57,18 +57,6 @@ fn fall(t: f32) -> f32 {
     (1.0 - t).max(0.0)
 }
 
-/// Which 2-wide special row/col of the (numTypes+2)^2 matrix a particle uses for the
-/// classic interaction force. Matter -> its own index; brain -> numTypes; neuron/sense ->
-/// numTypes+1 (spec section 4.7).
-#[inline]
-fn mat_type(cat: Category, t: u32, bands: &TypeBands) -> u32 {
-    match cat {
-        Category::Matter => t,
-        Category::Brain => bands.num_types,
-        _ => bands.num_types + 1,
-    }
-}
-
 /// Compute forces for every particle. `source` is the canonical (identity-ordered) array;
 /// `binned` is the spatial snapshot used for neighbor reads; `dest` receives new velocities
 /// and sense/motor signal updates, aligned to `source` by identity.
@@ -117,8 +105,9 @@ pub fn compute_forces(
         let is_sense = my_cat == Category::Sense;
         let is_special = is_brain || is_neuron || is_sense;
 
-        let m_idx = (my_type - bands.motor_base()) as usize; // valid if neuron
-        let s_idx = (my_type - bands.sense_base()) as usize; // valid if sense
+        // Local indices are only meaningful in their own category branches.
+        let m_idx = if is_neuron { (my_type - bands.motor_base()) as usize } else { 0 };
+        let s_idx = if is_sense { (my_type - bands.sense_base()) as usize } else { 0 };
         let sense_target = (s_idx as u32) % bands.num_types;
 
         // Per-sensor mode.
@@ -202,14 +191,28 @@ pub fn compute_forces(
                         continue;
                     }
 
-                    // ---- Classic interaction force (matrix) --------------------------
-                    let my_mt = mat_type(my_cat, my_type, bands);
-                    let q_mt = mat_type(q_cat, q_type, bands);
-                    let f = matrix.force(my_mt, q_mt, dist, repel);
-                    if f != 0.0 {
-                        let inv = 1.0 / dist;
-                        fx += rx * inv * f; // dir toward neighbor (positive = attract)
-                        fy += ry * inv * f;
+                    // ---- Classic interaction force ------------------------------------
+                    // matter-matter: always, via [myType][qType].
+                    // special-matter: only when electrical is on; the force is applied to
+                    //   the SPECIAL using its band row (numTypes = brain, numTypes+1 =
+                    //   neuron/sense) — spec §4.7 / WGSL section 1b. Matter never feels
+                    //   matrix force from specials, and specials don't interact with each
+                    //   other through the matrix.
+                    if is_matter && q_cat == Category::Matter {
+                        let f = matrix.force(my_type, q_type, dist, repel);
+                        if f != 0.0 {
+                            let inv = 1.0 / dist;
+                            fx += rx * inv * f; // dir toward neighbor (positive = attract)
+                            fy += ry * inv * f;
+                        }
+                    } else if e_on && is_special && q_cat == Category::Matter {
+                        let row = bands.num_types + u32::from(!is_brain);
+                        let f = matrix.force(row, q_type, dist, repel);
+                        if f != 0.0 {
+                            let inv = 1.0 / dist;
+                            fx += rx * inv * f;
+                            fy += ry * inv * f;
+                        }
                     }
 
                     // ---- Motor actuation: matter feels firing motors of its color ---
@@ -229,8 +232,12 @@ pub fn compute_forces(
                     }
 
                     // ---- Local magnetic B from motor neurons (matter only) ----------
-                    if is_matter && e_on && q_cat == Category::Neuron && dist < u_r {
-                        local_magnetic_b += q.signal * fall(dist / elec.neuron_radius.max(1.0));
+                    // Gate AND falloff use neuronRadius (spec §3 / WGSL §4b).
+                    if is_matter && e_on && q_cat == Category::Neuron {
+                        let n_r = elec.neuron_radius.max(1.0);
+                        if dist < n_r {
+                            local_magnetic_b += q.signal * fall(dist / n_r);
+                        }
                     }
 
                     // ---- Cohesion: specials cling to body + avoid overlap -----------
@@ -244,12 +251,12 @@ pub fn compute_forces(
                                 coh_y += ry * inv * w;
                             }
                         } else if q_cat == Category::Brain || q_cat == Category::Neuron || q_cat == Category::Sense {
-                            // special vs special
+                            // special vs special: hard repel at close range (WGSL §6)
                             let e_r = elec.urge_radius.max(1.0);
                             if dist < 8.0 {
                                 let inv = 1.0 / dist;
-                                coh_x += rx * inv * (elec.cohesion * 2.0); // repel
-                                coh_y += ry * inv * (elec.cohesion * 2.0);
+                                coh_x -= rx * inv * (elec.cohesion * 2.0); // repel
+                                coh_y -= ry * inv * (elec.cohesion * 2.0);
                             } else if dist < 0.6 * e_r {
                                 let inv = 1.0 / dist;
                                 coh_x += rx * inv * (elec.cohesion * 0.3); // attract
@@ -265,7 +272,8 @@ pub fn compute_forces(
                         let dy = ry * inv;
                         match sense_mode_local {
                             0 => {
-                                if dx * heading_x + dy * heading_y > cos_half {
+                                // Sight only counts when the sensor actually has a heading.
+                                if vlen > 0.001 && dx * heading_x + dy * heading_y > cos_half {
                                     seen_count += 1.0;
                                 }
                             }
@@ -289,12 +297,15 @@ pub fn compute_forces(
         let mut nvx = p.vx + fx * force_factor * dt60;
         let mut nvy = p.vy + fy * force_factor * dt60;
 
-        // Local-magnetic Lorentz (matter), using pre-update velocity.
+        // Local-magnetic Lorentz (matter). WGSL applies it to the POST-force velocity,
+        // saving both components so each uses the other's pre-update value.
         if is_matter && e_on && magnetic_strength != 0.0 && local_magnetic_b > 0.001 {
             let q = (p.particle_type * 2.3999632).sin();
             let b_local = magnetic_strength * local_magnetic_b;
-            nvx += q * p.vy * b_local * dt;
-            nvy -= q * p.vx * b_local * dt;
+            let old_nvx = nvx;
+            let old_nvy = nvy;
+            nvx += q * old_nvy * b_local * dt;
+            nvy -= q * old_nvx * b_local * dt;
         }
 
         // Cohesion on specials' velocity.
@@ -309,7 +320,9 @@ pub fn compute_forces(
         out.vy = nvy;
 
         if is_sense && e_on {
-            let num_matter_approx = (n as u32).max(1);
+            // Matter approximation excludes the special bands (spec §4.2 / WGSL).
+            let num_matter_approx =
+                ((n as u32).saturating_sub(elec.num_brains + elec.num_neurons + elec.num_sense)).max(1);
             let expected_count =
                 (num_matter_approx as f32) * PI * s_r * s_r / area / bands.num_types as f32;
             let (new_signal, new_control) = match sense_mode_local {

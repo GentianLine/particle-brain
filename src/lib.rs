@@ -18,5 +18,8 @@ pub mod sim;
 pub mod spatial;
 pub mod writer;
 
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 #[cfg(feature = "viewer")]
 pub mod viewer;

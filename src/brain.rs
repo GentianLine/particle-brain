@@ -143,7 +143,10 @@ impl BrainLayer {
         let num_motor = cfg.num_neurons as usize;
         let nt = cfg.num_types;
         let area = cfg.sim_width * cfg.sim_height;
-        let num_matter_approx = (cfg.num_particles.max(1)) as f32;
+        // Matter approximation excludes the special bands (spec §4.2 / WGSL).
+        let num_matter_approx = (cfg.total_particles()
+            .saturating_sub(cfg.num_brains + cfg.num_neurons + cfg.num_sense_neurons)
+            .max(1)) as f32;
         let u_r = cfg.urge_radius.max(1.0);
         let lr = cfg.brain_learn_rate;
 
@@ -410,6 +413,19 @@ impl BrainLayer {
                 *o = survivor as u32;
             }
         }
+    }
+
+    /// Particle index of each brain slot's particle (-1 if none). Mirrors
+    /// `Sim::build_type_to_idx` for the brain band only (first particle whose integer
+    /// type equals `numTypes + b`). Used to feed the GPU (`brainIdx`) and recomputed at
+    /// low frequency after lifecycle events.
+    pub fn brain_particle_indices(particles: &[Particle], bands: &TypeBands) -> Vec<i32> {
+        (0..bands.num_brains as usize)
+            .map(|b| {
+                let t = bands.num_types + b as u32;
+                particles.iter().position(|p| p.type_u32() == t).map(|i| i as i32).unwrap_or(-1)
+            })
+            .collect()
     }
 
     /// Number of currently-alive brains.

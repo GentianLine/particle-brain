@@ -19,9 +19,31 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # builds are fast and need no GPU/display.
 tgui = { version = "0.1.8", optional = true }
 
+# tgui 0.1.8 requires the winit 0.31.0-beta.2 line, but caret ranges on prereleases let the
+# resolver pick a newer beta (beta.4) that breaks tgui's own source. Pin the exact beta so the
+# viewer feature builds. These are optional + feature-gated, so headless never pulls winit.
+winit-core = { version = "=0.31.0-beta.2", optional = true }
+winit-common = { version = "=0.31.0-beta.2", optional = true }
+winit-wayland = { version = "=0.31.0-beta.2", optional = true }
+winit-x11 = { version = "=0.31.0-beta.2", optional = true }
+
+# GPU compute backend (feature `gpu`). Pinned to the exact wgpu already in the lockfile
+# (transitive via tgui) so `--features "gpu viewer"` shares a single wgpu build.
+wgpu = { version = "=29.0.4", optional = true }
+pollster = { version = "0.4", optional = true }
+
 [features]
 default = []
-viewer = ["dep:tgui"]
+viewer = [
+    "dep:tgui",
+    "dep:winit-core",
+    "dep:winit-common",
+    "dep:winit-wayland",
+    "dep:winit-x11",
+]
+# GPU compute backend for the physics + brain math. Off by default so headless CPU
+# builds stay dependency-light. `particle-brain run --gpu` (or auto-detect) uses it.
+gpu = ["dep:wgpu", "dep:pollster"]
 
 [[bin]]
 name = "particle-brain"
@@ -31,8 +53,11 @@ path = "src/main.rs"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+# Keep linked binaries under this machine's 100 MB file-size ulimit (wgpu debug info is large).
+split-debuginfo = "unpacked"
 
 # Keep debug builds reasonably fast too (the sim is the hot path).
 [profile.dev]
 opt-level = 2
 codegen-units = 4
+split-debuginfo = "unpacked"

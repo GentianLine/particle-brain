@@ -70,6 +70,10 @@ struct RunArgs {
     /// The CPU keeps low-frequency work (drift/damage/capture/lifecycle) + data writing.
     #[arg(long)]
     gpu: bool,
+    /// Headless run: capture data only, no live window [default: true]. Pass `--headless false`
+    /// to open a live window that renders the run in real time (needs `--features viewer`).
+    #[arg(long, action = clap::ArgAction::Set, default_value = "true")]
+    headless: bool,
 }
 
 fn load_config(path: &Option<PathBuf>) -> Result<Config, String> {
@@ -111,6 +115,26 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(f) = args.frames {
                 cfg.frames = f;
             }
+
+            // Live real-time window (non-headless). The viewer owns its own Sim and steps it
+            // in real time, rendering each frame with the layered display. It blocks until
+            // closed; no data files are written in this mode.
+            if !args.headless {
+                #[cfg(feature = "viewer")]
+                {
+                    return particle_brain::viewer::run_viewer(cfg)
+                        .map_err(|e| format!("live view: {}", e));
+                }
+                #[cfg(not(feature = "viewer"))]
+                {
+                    let _ = cfg;
+                    return Err(
+                        "the --no-headless live window requires building with `--features viewer`"
+                            .to_string(),
+                    );
+                }
+            }
+
             let mode = match args.mode.as_str() {
                 "full" => DataMode::Full,
                 "morphology" => DataMode::Morphology,

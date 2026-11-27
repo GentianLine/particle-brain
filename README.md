@@ -39,9 +39,33 @@ particle-brain run [OPTIONS]
   --verbose-every <N>      Progress line every N frames to stderr (0 = off) [default: 100].
   --screenshots            Write a PNG per sampled frame to <out>/screenshots/.
   --video [FPS]            Record MP4 via ffmpeg at FPS (default 30). `--video` alone -> 30.
+  --headless <true|false>  Headless data-only run [default: true]. Pass `--headless false`
+                           to open a live window that renders the run in real time
+                           (needs `--features viewer`).
 
 particle-brain template    Print the full default config as JSON.
 ```
+
+### Live view (watch a run in real time)
+
+`run` is headless by default (data files only). Flip `--headless false` to open a window that
+steps the sim at 60 fps and renders each frame live — no video/ffmpeg, no data capture in this
+mode. Build once with the viewer feature:
+
+```bash
+cargo build --release --features viewer
+./target/release/particle-brain run --config configs/example.json --headless false
+```
+
+The display is layered bottom-to-top so structure reads clearly:
+- **sense shadow** (bottom): off-black/grey dots under everything; depth scales with perception,
+  so the collective sense footprint reads as a dark shadow shaped by the senses.
+- **matter**: colored by an HSL palette over type.
+- **motor neurons** (above matter, below brains): clearly distinct from matter — a bright
+  near-white core with a halo ring in the target hue; radius **pulses** with firing (modulation).
+- **brains** (top): a gold hexagon for each alive brain.
+
+The same renderer powers `--screenshots` and `--video`, so those outputs show the same layered view.
 
 ---
 

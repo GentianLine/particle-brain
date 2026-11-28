@@ -142,6 +142,14 @@ pub struct BrainOpts {
     pub mutate_seed: u32,
     /// Current frame (low 32 bits; the CPU casts its u64 frame to u32 the same way).
     pub frame: u32,
+    /// C7: 1 if a self-model disruption window is active this frame (noise into neuron_mods).
+    pub disrupt: u32,
+    /// C7: std-dev of the disruption noise (cfg.rnn_disruption_magnitude; static).
+    /// (Rust name is snake_case; the WGSL `BrainOpts` field at this position is `disruptMag`.
+    ///  Only field order + type must match for the repr(C) uniform to be byte-exact.)
+    pub disrupt_mag: f32,
+    /// L1: one-shot latent kick magnitude for this frame (0 = off).
+    pub perturb: f32,
 }
 
 
@@ -262,6 +270,9 @@ pub struct GpuSim {
     u_elec: Buffer,            // ElectricalOptions uniform
     u_brain: Buffer,           // BrainOpts uniform (one write per frame, before submit)
     brain_opts: BrainOpts,     // static part of the per-frame BrainOpts (frame set in step)
+    /// Per-frame C7 disruption flag + L1 perturb magnitude, set by `GpuRun::step_frame` before `step()`.
+    disrupt_flag: u32,
+    perturb_mag: f32,
     readback_staging: Buffer,
     genome_staging: Buffer,
     metrics_staging: Buffer,
@@ -416,7 +427,7 @@ impl GpuSim {
         let counts_buf = mk(device, "counts", metrics_bytes, BufferUsages::STORAGE);
         let brain_metrics_buf =
             mk(device, "brainMetrics", metrics_bytes, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
-        let u_brain = mk(device, "uBrain", 64, BufferUsages::UNIFORM);
+        let u_brain = mk(device, "uBrain", 96, BufferUsages::UNIFORM);
 
         let readback_staging =
             mk(device, "readback", n_bytes, BufferUsages::MAP_READ | BufferUsages::COPY_DST);
@@ -805,6 +816,9 @@ impl GpuSim {
                 urge_radius: cfg.urge_radius,
                 mutate_seed: cfg.seed.unwrap_or(0x9E37_79B9) as u32, // == BrainLayer::mutate_seed
                 frame: 0,
+                disrupt: 0,
+                disrupt_mag: cfg.rnn_disruption_magnitude,
+                perturb: 0.0,
             },
             readback_staging,
             genome_staging,
@@ -848,6 +862,8 @@ impl GpuSim {
             scan_passes,
             num_slots,
             frame_counter: std::sync::atomic::AtomicU64::new(0),
+            disrupt_flag: 0,
+            perturb_mag: 0.0,
         })
     }
 
@@ -937,6 +953,8 @@ impl GpuSim {
             let frame = self.frame_counter.load(std::sync::atomic::Ordering::Relaxed) as u32;
             let mut bo = self.brain_opts;
             bo.frame = frame;
+            bo.disrupt = self.disrupt_flag;
+            bo.perturb = self.perturb_mag;
             queue.write_buffer(&self.u_brain, 0, &bytemuck_bytes(&bo));
             dispatch(
                 &mut encoder,
@@ -1140,14 +1158,46 @@ impl GpuRun {
         if experiments::maybe_drift(sim.frame, cfg, &mut sim.matrix, &mut sim.rng) {
             self.g.upload_matrix(&self.ctx.queue, &sim.matrix.rule, &sim.matrix.min_r, &sim.matrix.max_r);
         }
-        // 2. Damage (Sim::step #5): consumes the RNG stream every frame. Runs BEFORE the
-        // GPU step so this frame's force pass reads post-damage health, exactly as on CPU.
+        // 2. C7 self-model disruption (Sim::step #3): consumes the RNG stream BEFORE damage,
+        //    matching the CPU order (drift -> disrupt -> damage -> blockage) so both paths
+        //    stay bit-identical. The flag is consumed by the GPU brain pass this frame.
+        let disrupt = experiments::maybe_disrupt(sim.frame, cfg, &mut sim.disruption_left, &mut sim.rng);
+        sim.disrupt_log = if disrupt { 1.0 } else { 0.0 };
+        self.g.disrupt_flag = if disrupt { 1u32 } else { 0u32 };
+        // L1 one-shot latent kick (applied in the GPU brain pass when non-zero this frame).
+        self.g.perturb_mag = if cfg.latent_perturb_enabled && sim.frame == cfg.latent_perturb_frame as u64 {
+            cfg.latent_perturb_magnitude
+        } else {
+            0.0
+        };
+        // 3. Damage (Sim::step #5): consumes the RNG stream every frame.
         experiments::maybe_damage(sim.frame, cfg, &mut sim.neuron_health, &mut sim.damage_left, &mut sim.rng);
+        // 4. C9 blockage (Sim::step #5b): cut the top-K most active motors for a window. Uses
+        //    last frame's readback neuron_mods (one-frame lag, documented). Zeroes health so
+        //    this frame's force pass skips them (same gate as damage).
+        let mut just_started = false;
+        let block_active =
+            experiments::maybe_blockage(sim.frame, cfg, &mut sim.blockage_left, &mut just_started, &mut sim.rng);
+        if block_active {
+            if just_started || sim.blocked_motors.is_empty() {
+                sim.blocked_motors =
+                    experiments::topk_by_abs(&sim.brain.neuron_mods, cfg.blockage_topk as usize);
+            }
+            for &m in &sim.blocked_motors {
+                if (m as usize) < sim.neuron_health.len() {
+                    sim.neuron_health[m as usize] = 0.0;
+                }
+            }
+        } else {
+            sim.blocked_motors.clear();
+        }
+        sim.blockage_log = if block_active { 1.0 } else { 0.0 };
+        // 5. Upload health (damage + blockage) if it changed, so this frame's force pass sees it.
         if sim.neuron_health != self.health_uploaded {
             self.g.upload_health(&self.ctx.queue, &sim.neuron_health);
             self.health_uploaded = sim.neuron_health.clone();
         }
-        // 3. GPU hot path (Sim::step #2-9): brain layer + spatial hash + forces + scatter + advance.
+        // 6. GPU hot path (Sim::step #2-9): brain layer + spatial hash + forces + scatter + advance.
         let sub = self.g.step(&self.ctx.device, &self.ctx.queue);
         // 4. Sync: one blocking poll per frame. NOTE: optimize later with double-buffering /
         // async mapping if the headless run becomes GPU-bound — it shouldn't, since CPU data

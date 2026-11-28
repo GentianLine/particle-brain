@@ -62,3 +62,66 @@ pub fn maybe_damage(
     }
     let _ = frame;
 }
+
+/// C7 self-model disruption: with probability `rnn_disruption_probability` per frame, start a
+/// window of `rnn_disruption_duration` frames. Returns true if the disruption is ACTIVE this
+/// frame (the caller injects deterministic noise into the brain's latent output). The window
+/// counter `left` is owned by the caller and shared across frames.
+pub fn maybe_disrupt(frame: u64, cfg: &Config, left: &mut u32, rng: &mut Rng) -> bool {
+    let _ = frame;
+    if !cfg.rnn_disruption_enabled {
+        *left = 0;
+        return false;
+    }
+    if *left > 0 {
+        // Active window continues (the frame at which it reaches 0 is its last).
+        *left -= 1;
+        return true;
+    }
+    if rng.f01() < cfg.rnn_disruption_probability {
+        *left = cfg.rnn_disruption_duration.max(1);
+        return true;
+    }
+    false
+}
+
+/// C9 blockage event: with probability `blockage_probability` per frame, start a window of
+/// `blockage_duration` frames. Returns `(active, just_started)`. When `just_started` is true the
+/// caller must (re)select the blocked motors; otherwise it reuses its stored set for the duration.
+pub fn maybe_blockage(
+    frame: u64,
+    cfg: &Config,
+    left: &mut u32,
+    just_started: &mut bool,
+    rng: &mut Rng,
+) -> bool {
+    let _ = frame;
+    *just_started = false;
+    if !cfg.blockage_enabled {
+        *left = 0;
+        return false;
+    }
+    if *left > 0 {
+        *left -= 1;
+        return true; // reuse the stored blocked set for the rest of the window
+    }
+    if rng.f01() < cfg.blockage_probability {
+        *left = cfg.blockage_duration.max(1);
+        *just_started = true;
+        return true;
+    }
+    false
+}
+
+/// The `k` motor local indices with the largest |value| (ties broken by lower index).
+pub fn topk_by_abs(vals: &[f32], k: usize) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..vals.len()).collect();
+    order.sort_by(|&a, &b| {
+        vals[b]
+            .abs()
+            .partial_cmp(&vals[a].abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    order.into_iter().take(k).map(|i| i as u32).collect()
+}

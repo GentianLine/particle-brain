@@ -37,6 +37,16 @@ pub struct Sim {
     pub neuron_health: Vec<f32>,
     /// Remaining damaged ticks per motor (experiments::maybe_damage; re-uploaded to the GPU on change).
     pub damage_left: Vec<u32>,
+    // ---- C7 self-model disruption + C9 blockage state -------------------------
+    /// Frames remaining in the current C7 disruption window (0 = inactive).
+    pub disruption_left: u32,
+    /// Frames remaining in the current C9 blockage window (0 = inactive).
+    pub blockage_left: u32,
+    /// Motor locals currently blocked by an active C9 blockage window (empty when inactive).
+    pub blocked_motors: Vec<u32>,
+    /// Per-frame log flags written to the .pbz brain block (C8 logging for D1/A1/D2).
+    pub disrupt_log: f32,
+    pub blockage_log: f32,
     pub lifecycle: Lifecycle,
     pub frame: u64,
     /// Precomputed `pow(1 - friction_factor, dt*60)` applied to velocity each step.
@@ -109,6 +119,11 @@ impl Sim {
             scratch: vec![Particle::default(); total],
             neuron_health: vec![1.0f32; cfg.num_neurons as usize],
             damage_left: vec![0u32; cfg.num_neurons as usize],
+            disruption_left: 0,
+            blockage_left: 0,
+            blocked_motors: Vec::new(),
+            disrupt_log: 0.0,
+            blockage_log: 0.0,
             lifecycle: Lifecycle::new(num_slots),
             frame: 0,
             seed,
@@ -162,12 +177,34 @@ impl Sim {
         experiments::maybe_drift(self.frame, cfg, &mut self.matrix, &mut self.rng);
         // 2. type map
         let tmap = self.build_type_to_idx();
-        // 3. brain step (forward + metrics + learning)
-        self.brain.step(&mut self.particles, &tmap, cfg, &self.bands);
+        // 3. brain step (forward + metrics + learning) [+ C7 disruption noise into neuron_mods]
+        let disrupt = experiments::maybe_disrupt(self.frame, cfg, &mut self.disruption_left, &mut self.rng);
+        self.brain.step(&mut self.particles, &tmap, cfg, &self.bands, self.frame, disrupt);
         // 4. mutate needs
         self.brain.mutate_needs(self.frame);
         // 5. damage
         experiments::maybe_damage(self.frame, cfg, &mut self.neuron_health, &mut self.damage_left, &mut self.rng);
+        // 5b. C9 blockage: cut the top-K most active motors for a window (health -> 0 => no actuation).
+        let mut just_started = false;
+        let block_active =
+            experiments::maybe_blockage(self.frame, cfg, &mut self.blockage_left, &mut just_started, &mut self.rng);
+        if block_active {
+            if just_started || self.blocked_motors.is_empty() {
+                // Top-K by current |neuron_mods| (fresh on CPU; one-frame-lagged readback on GPU).
+                self.blocked_motors =
+                    experiments::topk_by_abs(&self.brain.neuron_mods, cfg.blockage_topk as usize);
+            }
+            for &m in &self.blocked_motors {
+                if (m as usize) < self.neuron_health.len() {
+                    self.neuron_health[m as usize] = 0.0;
+                }
+            }
+        } else {
+            self.blocked_motors.clear();
+        }
+        // Log flags for the .pbz brain block (C8: D1/A1/D2 read these to find event windows).
+        self.disrupt_log = if disrupt { 1.0 } else { 0.0 };
+        self.blockage_log = if block_active { 1.0 } else { 0.0 };
         // 6. spatial hash
         let binned = build_grid(&self.particles, &self.grid);
         // 7. forces

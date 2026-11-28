@@ -167,6 +167,11 @@ impl DataWriter {
         for v in &sim.neuron_health {
             push_f32(&mut buf, *v);
         }
+        // C8 logging (D1/A1/D2): per-frame disruption/blockage event flags. Appended at the END
+        // of the brain block so files written before this change (without these two floats)
+        // still parse — the Python reader detects their presence by remaining byte count.
+        push_f32(&mut buf, sim.disrupt_log);
+        push_f32(&mut buf, sim.blockage_log);
 
         // gzip to state_XXXXXX.pbz
         let path = self.dir.join(format!("state_{:06}.pbz", self.sample_idx));

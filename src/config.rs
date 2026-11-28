@@ -82,6 +82,38 @@ pub struct Config {
     pub neuron_damage_probability: f32,
     pub neuron_damage_duration: u32,
 
+    // ---- Self-model disruption (C7) ------------------------------------------
+    // "Blind the self-model" for a window of frames: additive deterministic Gaussian noise is
+    // injected into the brain's latent output (neuron_mods), decoupling the report from the
+    // body and (in quiet domains) over-reporting. See docs/experiments C7 in the design doc.
+    pub rnn_disruption_enabled: bool,
+    /// Probability per frame of starting a disruption window (p_rnn).
+    pub rnn_disruption_probability: f32,
+    /// Length of each disruption window, in frames (M).
+    pub rnn_disruption_duration: u32,
+    /// Std-dev of the Gaussian noise added to neuron_mods while a window is active.
+    pub rnn_disruption_magnitude: f32,
+
+    // ---- Blockage event (C9) -------------------------------------------------
+    // Cut the "obvious action path": for a window of frames, block the top-K most active motor
+    // neurons (by |neuron_mods|) so their actuation is zeroed (health -> 0).
+    pub blockage_enabled: bool,
+    /// Probability per frame of starting a blockage event.
+    pub blockage_probability: f32,
+    /// Length of each blockage window, in frames.
+    pub blockage_duration: u32,
+    /// K = how many of the most active motors to block (default 3).
+    pub blockage_topk: u32,
+
+    // ---- Latent perturbation (L1) -------------------------------------------
+    // One-shot causal intervention: at `latent_perturb_frame`, add a deterministic signed kick
+    // to every motor's latent output; the analysis then checks whether the effect decays.
+    pub latent_perturb_enabled: bool,
+    /// Frame index at which the one-shot perturbation is injected (0 = never).
+    pub latent_perturb_frame: u32,
+    /// Magnitude of the per-motor kick (alternating sign by motor index).
+    pub latent_perturb_magnitude: f32,
+
     // ---- Lifecycle --------------------------------------------------------------
     pub cloning_enabled: bool,
     pub clone_metric_threshold: f32,
@@ -174,6 +206,20 @@ impl Default for Config {
             damage_enabled: false,
             neuron_damage_probability: 0.01,
             neuron_damage_duration: 60,
+
+            rnn_disruption_enabled: false,
+            rnn_disruption_probability: 0.01,
+            rnn_disruption_duration: 50,
+            rnn_disruption_magnitude: 0.5,
+
+            blockage_enabled: false,
+            blockage_probability: 0.005,
+            blockage_duration: 50,
+            blockage_topk: 3,
+
+            latent_perturb_enabled: false,
+            latent_perturb_frame: 0,
+            latent_perturb_magnitude: 0.5,
 
             cloning_enabled: true,
             clone_metric_threshold: 1.5,

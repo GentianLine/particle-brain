@@ -132,12 +132,19 @@ impl BrainLayer {
 
     /// Per-frame brain step: gather inputs, forward pass, metrics, delta-rule learning.
     /// `type_to_idx` maps an integer type -> particle index (-1 if none).
+    ///
+    /// `disrupt` (C7): when true, inject deterministic per-(frame, motor) Gaussian noise into
+    /// the owned motors' latent output (`neuron_mods`). The salt/seed MUST match brainStep.wgsl
+    /// exactly (salt = frame*10000 + motor_local, seed = mutate_seed) so CPU and GPU stay
+    /// bit-identical.
     pub fn step(
         &mut self,
         particles: &mut [Particle],
         type_to_idx: &[i32],
         cfg: &Config,
         bands: &TypeBands,
+        frame: u64,
+        disrupt: bool,
     ) {
         let num_sense = cfg.num_sense_neurons as usize;
         let num_motor = cfg.num_neurons as usize;
@@ -202,7 +209,19 @@ impl BrainLayer {
                 for hi in 0..h {
                     acc += self.genome[out_base + mi * h + hi] * h2[hi]; // Wout row-major
                 }
-                self.neuron_mods[ml] = acc.tanh().clamp(-1.0, 1.0);
+                let val = acc.tanh().clamp(-1.0, 1.0);
+                let mut out_val = val;
+                if disrupt {
+                    // C7: deterministic noise, bit-exact with brainStep.wgsl (see step() docs).
+                    let salt = (frame as u32).wrapping_mul(10_000).wrapping_add(ml as u32);
+                    out_val += gauss3(salt, self.mutate_seed) * cfg.rnn_disruption_magnitude;
+                }
+                // L1: one-shot signed kick at the configured frame (bit-exact with brainStep.wgsl).
+                if cfg.latent_perturb_enabled && frame == cfg.latent_perturb_frame as u64 {
+                    let sgn = if ml % 2 == 0 { 1.0 } else { -1.0 };
+                    out_val += sgn * cfg.latent_perturb_magnitude;
+                }
+                self.neuron_mods[ml] = out_val;
             }
 
             // ---- Metrics per need -------------------------------------------------

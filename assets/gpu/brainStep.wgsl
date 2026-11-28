@@ -79,6 +79,9 @@ struct BrainOpts {
     urgeRadius: f32,
     mutateSeed: u32,      // cfg.seed constant (hash-based mutation salt seed)
     frame: u32,           // current frame (low 32 bits; CPU casts u64 -> u32 the same way)
+    disrupt: u32,         // C7: 1 if a self-model disruption window is active this frame
+    disruptMag: f32,      // C7: std-dev of the disruption noise (cfg.rnn_disruption_magnitude)
+    perturb: f32,         // L1: one-shot latent kick magnitude for this frame (0 = off)
 };
 
 // ---- hash-based Gaussian (verbatim port of `rng::hash_u32` / `gauss3`) --------
@@ -254,9 +257,21 @@ fn brainStep(@builtin(workgroup_id) wid : vec3u,
     // out[mi] = clamp(tanh( sum_hi Wout[mi*h + hi] * h2[hi] ), -1, 1)   (Wout row-major [m][h])
     // Written to neuronMods at the owned motor's local index (disjoint across brains).
     if (doWork && tid < M) {
+        let nLocal = wg_motorList[tid];
         var acc : f32 = 0.0;
         for (var hi = 0u; hi < H; hi += 1u) { acc += genome[weightBase + S * H + H * H + tid * H + hi] * wg_h2[hi]; }
-        neuronMods_rw[wg_motorList[tid]] = clamp(tanh(acc), -1.0, 1.0);
+        var outVal : f32 = clamp(tanh(acc), -1.0, 1.0);
+        // C7: deterministic per-(frame, motor) noise — MUST match brain.rs salt/seed exactly.
+        if (opts_bs.disrupt == 1u) {
+            let salt = opts_bs.frame * 10000u + nLocal;
+            outVal += gauss3(salt, opts_bs.mutateSeed) * opts_bs.disruptMag;
+        }
+        // L1: one-shot signed kick (alternating sign by motor local), matches brain.rs.
+        if (opts_bs.perturb != 0.0) {
+            let sgn = select(1.0, -1.0, (nLocal % 2u) == 1u);
+            outVal += opts_bs.perturb * sgn;
+        }
+        neuronMods_rw[nLocal] = outVal;
     }
     workgroupBarrier();
 

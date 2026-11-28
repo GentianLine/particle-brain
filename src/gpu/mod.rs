@@ -31,6 +31,10 @@ use wgpu::{
     ShaderModuleDescriptor, ShaderSource, SubmissionIndex,
 };
 
+pub mod render;
+#[cfg(feature = "live")]
+pub mod window;
+
 use crate::brain::{BrainLayer, FIELDS_PER_NEED, GENOME_STRIDE, NEEDS_PER_BRAIN};
 use crate::config::{Config, WallMode};
 use crate::experiments;
@@ -144,6 +148,11 @@ pub struct BrainOpts {
 /// A live wgpu device + queue plus a human-readable adapter name (for logs/HUD).
 #[derive(Clone)]
 pub struct GpuContext {
+    /// Kept for the live window, which needs an `Instance` to create a swapchain surface on a
+    /// winit window and the `Adapter` to query surface capabilities (the device/queue above are
+    /// compute-only handles).
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
     pub device: Device,
     pub queue: Queue,
     pub adapter_name: String,
@@ -189,6 +198,8 @@ pub async fn init() -> Result<GpuContext, String> {
         .map_err(|e| format!("failed to create device: {e:?}"))?;
 
     Ok(GpuContext {
+        instance,
+        adapter,
         device,
         queue,
         adapter_name,
@@ -1000,6 +1011,13 @@ impl GpuSim {
         queue.submit([encoder.finish()])
     }
 
+    /// Canonical particle buffer (11 f32 each). Exposed for the render pass, which reads it
+    /// as a storage binding; also the readback source.
+    #[allow(dead_code)]
+    pub fn particles_buffer(&self) -> &Buffer {
+        &self.particles
+    }
+
     /// Block until `submission` completes, then copy the canonical particle state to CPU.
     /// Returns N * 11 f32 (row-major by particle).
     pub fn readback_particles(
@@ -1083,6 +1101,11 @@ pub struct GpuRun {
 }
 
 impl GpuRun {
+    /// Access to the underlying `GpuSim` (for the render pass / tests).
+    pub fn g(&self) -> &GpuSim {
+        &self.g
+    }
+
     /// Build the device + `GpuSim` and upload all initial state from a freshly constructed
     /// `Sim`.
     pub fn new(sim: &Sim) -> Result<Self, String> {
@@ -1389,6 +1412,124 @@ mod tests {
             "fell back to a software rasterizer: {}",
             ctx.adapter_name
         );
+    }
+
+    /// M-G5 acceptance: the GPU render pass actually rasterizes particles. An offscreen frame
+    /// must contain a healthy number of non-background pixels (colored matter + gold brains +
+    /// motor cores), proving the live view shows the sim rather than a blank/grey canvas.
+    #[test]
+    fn gpu_render_offscreen_shows_particles() {
+        use super::render::GpuRender;
+        use wgpu::{
+            Extent3d, MapMode, Origin3d, TexelCopyBufferInfo, TexelCopyBufferLayout,
+            TexelCopyTextureInfo, TextureAspect,
+        };
+
+        let mut cfg = Config::default();
+        cfg.seed = Some(7);
+        cfg.num_particles = 600;
+        cfg.num_types = 6;
+        cfg.num_brains = 2;
+        cfg.num_neurons = 8;
+        cfg.num_sense_neurons = 10;
+        cfg.num_clone_pool = 4;
+        cfg.sim_width = 300.0;
+        cfg.sim_height = 300.0;
+
+        let sim = Sim::new(cfg.clone());
+        let run = GpuRun::new(&sim).expect("gpu init");
+        let device = &run.ctx.device;
+        let queue = &run.ctx.queue;
+        let w = 300u32;
+        let h = 300u32;
+
+        let (tex, view) = GpuRender::create_offscreen(device, w, h);
+        let mut render = GpuRender::new(
+            device,
+            queue,
+            run.g().particles_buffer(),
+            &cfg,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("build render pipeline");
+
+        // bytes-per-row must respect COPY_BYTES_PER_ROW_ALIGNMENT (256); pad the row stride.
+        let align = 256u32;
+        let bpr = ((w * 4 + align - 1) / align) * align;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("render-readback"),
+            size: (h as u64) * bpr as u64,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        render.draw(&mut enc, queue, &cfg, &view, w, h, 1.0, 0.0, 0.0);
+        enc.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::default(),
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: None },
+            },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let sub = queue.submit([enc.finish()]);
+        staging.slice(..).map_async(MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })
+            .expect("device poll (render readback)");
+
+        let data = staging.slice(0..).get_mapped_range().to_vec();
+        // Background clear color is ~ (5, 5, 8); count pixels clearly above it (row stride = bpr),
+        // plus gold-ish pixels (brain hexagons) and saturated/colored pixels (matter).
+        let mut lit = 0usize;
+        let mut gold = 0usize;
+        let mut colored = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y as usize) * (bpr as usize) + (x as usize) * 4;
+                let r = data[i] as i32;
+                let g = data[i + 1] as i32;
+                let b = data[i + 2] as i32;
+                if (r - 5).abs() + (g - 5).abs() + (b - 8).abs() > 40 {
+                    lit += 1;
+                    // bone/ivory fill ~ (245,237,214): warm off-white (r>=g>b, low saturation)
+                    if r > 205 && g > 190 && b > 150 && b < 236 && (r - b) > 18 {
+                        gold += 1;
+                    }
+                    // saturated matter: a channel clearly dominates the others
+                    let mx = r.max(g).max(b);
+                    let mn = r.min(g).min(b);
+                    if mx - mn > 60 && mx > 90 {
+                        colored += 1;
+                    }
+                }
+            }
+        }
+        let total = (w as usize) * (h as usize);
+        eprintln!("[render test] lit={lit} bone_brains={gold} colored_matter={colored} / {total}");
+        // ~600 matter dots of radius ~1px light ~2-4 px each (≈1.5k), plus brains/motors.
+        // A robust "clearly not blank" bar: hundreds of lit pixels, and not the whole frame.
+        assert!(
+            lit > 300 && lit > total / 200,
+            "too few lit pixels — render produced a blank canvas: {lit}",
+        );
+        assert!(
+            lit < total * 3 / 4,
+            "everything lit — likely a shader/clear-color bug",
+        );
+        // Brains must appear as gold circles (2 alive brains in this config). With the +0.25
+        // palette offset no matter type is gold-ish, so `gold` counts only brain dots here;
+        // small brains (~15-20 px each at scale 1.0) give ~30+ total.
+        assert!(gold > 20, "no bone/ivory brain pixels rendered: {gold}");
+        // Matter must be multi-colored (not a single flat hue).
+        assert!(colored > lit / 10, "matter not rendering with color: colored={colored} lit={lit}");
     }
 
     // ---- M-G1 acceptance tests ----------------------------------------------------

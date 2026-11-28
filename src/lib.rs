@@ -11,15 +11,10 @@ pub mod matrix;
 pub mod particle;
 pub mod physics;
 pub mod positions;
-pub mod render;
 pub mod rng;
-pub mod video;
 pub mod sim;
 pub mod spatial;
 pub mod writer;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
-
-#[cfg(feature = "viewer")]
-pub mod viewer;

@@ -445,87 +445,91 @@ A brain is **stomach-adjacent** if any stomach particle is within `stomach_brain
 for metric counting) or as a pre-pass. The effect is **graded**: strength scales with
 `(1 - dist / stomach_brain_radius)` for the nearest stomach.
 
-### 7.2 Stomach as sensor (no new drive)
+### 7.2 Stomach as attention amplifier (no new drive)
 
-The stomach does **not** add a need, capture a sense neuron, or inject a synthetic urge into the
-teach signal. Instead, it **modulates an already-owned sense neuron's signal**, making itself
-visible to the brain through a channel that already exists.
+The stomach does **not** add a need, capture a sense neuron, inject a synthetic urge into the
+teach signal, or speak its hunger level into a channel. Instead, it **pushes attention**: when a
+hungry stomach is adjacent to a brain, it amplifies the signals of that brain's owned sense
+neurons which target the food color. The brain still sees *where* food is; it just sees it more
+strongly. The existing learning machinery then does the rest.
 
 #### Mechanism
 
-When a brain is stomach-adjacent (within `stomach_brain_radius`), the stomach writes its hunger
-level into one of the brain's owned sense neurons:
+In `brain::step`, after gathering `x[j]` from owned senses, apply a gain to every input channel
+whose sense targets the food color:
 
 ```rust
-// In brain::step, after gathering x[j] from owned senses:
+// In brain::step, inside the per-brain loop, after x[] is assembled:
 if stomach_adjacent {
-    // Pick which owned sense to modulate (deterministic):
-    //   1. Prefer the owned sense whose target color == food_color.
-    //      (sense local s targets color s % num_types)
-    //   2. If none targets food_color, use the owned sense with the lowest current signal
-    //      (tiebreak: lowest local index).
-    let sense_local = pick_stomach_channel(owned_sense_list, food_color, &x);
-    if let Some(j) = sense_local {
-        // Mix stomach hunger into that sense's contribution to x[j].
-        // The stomach's "perception" is its hunger, not a spatial measurement:
-        let stomach_signal = adjacency_strength * stomach_hunger;  // both in [0,1]
-        x[j] = (x[j] * (1.0 - 0.7) + stomach_signal * 0.7);  // 70% stomach, 30% original
+    let attention = adjacency_strength * stomach_hunger;  // both in [0,1], product in [0,1]
+    for (j, &sl) in sense_list.iter().enumerate() {
+        // Sense local index sl targets color (sl % num_types).
+        if (sl as u32) % bands.num_types == cfg.food_color {
+            x[j] *= 1.0 + stomach_attention_boost * attention;  // e.g. boost = 1.0 → up to 2× signal
+        }
     }
 }
 ```
 
-#### Why this works without a new drive
+That's it. One multiplication per food-targeting sense input. No channel selection, no mixing,
+no overwriting spatial information.
 
-The brain's learning loop is unchanged:
-- **Inputs** `x[j]` come from owned senses (as always). One of them now carries a hunger signal
-  instead of (or mixed with) a spatial measurement.
-- **Metrics** are computed from matter counts near the brain (as always).
-- **Teach** = mean error across needs (as always): `(setpoint − metric) / scale × gain`.
-- **Delta rule** updates weights to reduce teach (as always).
+#### Why this is "attention" and not a drive
 
-The stomach never says "want food." It says, through sense channel j, "I am at level 0.8." The
-brain's network must learn the correlation: *when this input is high AND my metric for color C
-is low, I should push C-colored matter toward the stomach.* That correlation is discovered by the
-delta rule over many frames — the same way any sense neuron teaches a brain about its world.
+In the brain's network, the input vector `x` feeds into hidden layers via learned weights. A
+higher `x[j]` means the food-color senses contribute more strongly to every downstream neuron.
+This is exactly what an attention mechanism does: it doesn't add new information, it **reweights
+existing information** so that the network allocates more capacity to the relevant channel.
 
-No genome mutation, no new fields, no explicit goal. The stomach is *perceived*, not *commanded*.
-
-#### Which sense channel?
-
-Sense neuron local index `s` targets color `s % num_types`. So:
-- If the brain owns a sense with `s % num_types == food_color`, use it. The stomach's hunger
-  overwrites that sense's spatial report — the brain "smells its own hunger" through the food
-  channel.
-- If no owned sense targets the food color, use the lowest-signal owned sense. The brain will
-  learn to associate this channel with hunger and (over many frames) may develop a need whose
-  target happens to be food_color — but that emerges from learning, not from us setting it.
+The stomach never says "want food." It says, implicitly, *"the thing you're sensing in color C
+is more important right now."* The brain's delta rule then does what it always does:
+- If a need targets food_color and its metric is low (food not near the brain), the amplified
+  input makes the teach error larger → weights update faster toward wiring motors that gather
+  food.
+- If no need targets food_color yet, the amplified food-channel inputs still flow through the
+  network. Over many frames, `mutate_needs` will drift a setpoint onto food_color (it's one of
+  the palette colors), and once it does, that need becomes "the eat drive" — **learned, not
+  assigned**.
 
 #### Determinism
 
-The pick is fully deterministic: iterate owned senses in local-index order, first match wins for
-the food-color test; lowest-signal + lowest-index for the fallback. No RNG.
+Fully deterministic: iterate owned senses in local-index order (already the case), check target
+color (pure arithmetic), multiply. No RNG, no channel selection, no tiebreaks.
 
 #### Tuning
 
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| Mix weight (stomach fraction) | **0.7** | The stomach dominates the channel when adjacent; the original spatial signal is preserved at 30% so the brain doesn't lose all information from that sensor. |
-| `adjacency_strength` | `(1 − dist/stomach_brain_radius)` | Graded: full effect at contact, zero at range boundary. |
-| `stomach_hunger` | `s.control` ∈ [0,1] | The stomach's own hunger field (§3). Decays over time; spikes to 1 on eating. |
+| `stomach_attention_boost` | **1.0** | Multiplier on the attention term. With boost=1.0 and full adjacency + full hunger, food senses get 2× signal. With boost=0.5, up to 1.5×. |
+| `adjacency_strength` | `(1 − dist/stomach_brain_radius)` | Graded: 1.0 at contact → 0 at range boundary. |
+| `stomach_hunger` | `s.control` ∈ [0,1] | The stomach's own hunger field (§3). Full when empty, decays after eating. A well-fed stomach pushes no attention. |
+
+The product `adjacency_strength × stomach_hunger` means: a nearby but full stomach pushes no
+attention (it doesn't need food), and a hungry but distant stomach pushes no attention (the brain
+can't help it). Only a **hungry, close** stomach amplifies.
+
+#### Interaction with §7.5 (sense sensitivity boost)
+
+§7.5 boosts the *radius* of all owned senses when stomach-adjacent. §7.2 boosts the *signal*
+of food-targeting senses specifically. They compose multiplicatively:
+```
+effective_signal = base_sense_signal × (1 + sense_boost × adj) × (1 + attention_boost × adj × hunger)
+```
+The first factor is a uniform sensitivity gain ("well-fed brains see more"); the second is a
+selective attention gain ("hungry stomachs make food salient"). Both are continuous and reversible.
 
 #### What the brain learns (emergent behavior)
 
 Over hundreds of frames, the delta rule will:
-1. Detect that sense channel j correlates with food scarcity (hunger high → food metric low).
-2. Wire motor outputs so that when x[j] is high, the brain pushes food-colored matter toward
-   the stomach region (because that's what reduces the teach error for any need targeting food).
-3. If no need targets food_color, the brain may develop one: the setpoint for a random need will
-   drift (via `mutate_needs`) until it lands on food_color, and then that need becomes "the eat
-   drive" — learned, not assigned.
+1. Notice that food-channel inputs are periodically amplified (when a hungry stomach is near).
+2. Correlate the amplification with low food metrics (food not yet gathered).
+3. Wire motor outputs so that amplified food-channel activity → motors push food-colored matter
+   toward the stomach region.
+4. If no need targets food_color, one will emerge via `mutate_needs` drift (the setpoint walks
+   through the palette; when it lands on food_color, that need locks onto the amplification and
+   becomes a stable eat-drive).
 
-This last point is the key aesthetic: **the stomach doesn't give the brain a goal. It gives the
-brain information, and the brain's existing learning machinery grows a goal out of that
-information.** The drive emerges.
+**The stomach gives the brain information, not goals. The drive emerges from learning.**
 
 ### 7.3 Neural damage repair
 
@@ -594,10 +598,10 @@ cheaper to implement (no radius change in the scan).
 
 | Effect | Mechanism | Strength param | Range |
 |--------|-----------|----------------|-------|
-| Drive to eat | Bias teach signal toward food metric | `stomach_drive_weight = 0.3` | `stomach_brain_radius = 40` |
+| Attention to food | Amplify food-color sense signals by `(1 + boost × adj × hunger)` | `stomach_attention_boost = 1.0` | `stomach_brain_radius = 40` |
 | Repair damage | Double heal rate + prevent new damage | (fixed 2×) | same |
-| Motor gain boost | Multiply `brain_gain` by `(1 + 0.5 * adj)` | `stomach_boost = 0.5` | same |
-| Sense sensitivity | Multiply sense signal by `(1 + 0.3 * adj)` | `sense_boost = 0.3` | same |
+| Motor gain boost | Multiply `brain_gain` by `(1 + 0.5 × adj)` | `stomach_boost = 0.5` | same |
+| Sense sensitivity | Multiply all sense signals by `(1 + 0.3 × adj)` | `sense_boost = 0.3` | same |
 
 All effects are **continuous** (scale with proximity) and **reversible** (fade as stomach moves
 away). No hysteresis needed.
@@ -623,7 +627,7 @@ pub stomach_food_strength: f32,   // force strength; default 0.08
 pub stomach_brain_radius: f32,    // adjacency range for brain effects; default 40.0
 pub stomach_boost: f32,           // motor gain boost fraction; default 0.5
 pub sense_boost: f32,            // sense sensitivity boost fraction; default 0.3
-pub stomach_drive_weight: f32,   // teach signal bias weight; default 0.3
+pub stomach_attention_boost: f32, // food-sense amplification multiplier; default 1.0
 
 // Plant params:
 pub plant_radius: f32,           // absorb/release range; default 40.0
@@ -753,3 +757,197 @@ zones that brains can learn to exploit.
 - **Stomach-brain symbiosis scoring:** track a per-brain "nutrition score" (integral of adjacency
   over time) as an additional lifecycle metric — well-nourished brains live longer / clone more
   readily.
+
+---
+
+## 15. Using this system to test multi-step modeling, strategy & spatial memory
+
+### 15.1 What makes this a genuine cognitive test
+
+The critical architectural fact: **sense neurons only perceive matter of their target color.**
+Plants and stomachs are special particles — they are *invisible* to senses. A brain can never
+directly sense "there is a plant at (x,y)." It can only observe:
+
+- Food appearing/disappearing at specific locations over time (seed release / eating).
+- The attention signal (§7.2) telling it a stomach is hungry and nearby — but not *where* the
+  food is.
+- Its own motor outputs' effects on matter positions (via the metric loop).
+
+Therefore, any "memory of where plants are" must be **inferred from temporal food patterns**:
+food reappears at location X every ~60 frames → something invisible is generating it there →
+keep coming back to X. This is a genuine inductive reasoning challenge, not a perception task.
+
+Similarly, "multi-step planning" means: the brain must act now in a way that sets up a *future*
+benefit (e.g., move food toward a plant region *before* it's hungry, anticipating that the
+plant will recycle it and make more available later). A reactive brain only acts when hunger is
+high; a planning brain acts *in anticipation* of future hunger.
+
+### 15.2 Behaviors to detect
+
+| Capability | Observable signature in data |
+|------------|------------------------------|
+| **Spatial memory of plants** | Motor force vectors consistently point toward fixed spatial regions (plant locations) even when no food is currently visible there. The direction persists across frames where food metrics are zero (brain is "navigating blind" toward remembered source). |
+| **Temporal modeling (seed timing)** | Motor activation shows periodicity synchronized with the plant's seed interval (60 frames). Autocorrelation of `neuron_mods` peaks at lag=60. A brain that models timing fires *just before* release (anticipatory) rather than just after (reactive). |
+| **Multi-step strategy** | Food is routed toward plant regions when the brain's food metric is already satisfied (not hungry) — i.e., the brain "stocks up" for future scarcity. Detectable as: motor force on food-colored matter directed toward plant region while local food count > setpoint. |
+| **Strategy (spatial exploitation)** | Brain positions itself between a stomach and a plant (the "choke point" where food flows), rather than at either endpoint. Detectable as: sustained brain position in the midpoint arc between nearest stomach + nearest plant over many frames. |
+
+### 15.3 Experimental conditions
+
+Run the same seed across these conditions (isolate one variable each):
+
+| Condition | Config change | Tests |
+|-----------|---------------|-------|
+| **A: Full system** | Stomachs + plants enabled, fixed plant positions | Baseline: all capabilities possible |
+| **B: No plants** | `num_plants = 0` | Removes recycling → no temporal pattern to learn. If memory/timing effects vanish, they were plant-driven. |
+| **C: Moving plants** | Plants get normal friction (0.3) instead of 0.95, so they drift slowly | If brains truly *remember* positions, performance degrades as plants move. If they're just reacting to current food, they adapt within ~1 seed interval. |
+| **D: Long seed interval** | `plant_seed_interval = 300` (5s instead of 1s) | Slower cycle → easier to detect periodicity in autocorrelation. Also makes multi-step planning more valuable (longer wait between refills). |
+| **E: Single plant** | `num_plants = 1`, centered | Removes spatial choice. If brains still show spatial structure, it's not memory of *location* but memory of *timing*. |
+| **F: No stomachs** | `num_stomachs = 0` | Plants produce but nothing consumes → food just accumulates. Tests whether the *interaction* (not just presence) drives learning. |
+
+### 15.4 Metrics to extract from .pbz / telemetry
+
+Per sampled frame, per brain:
+- **Plant-direction consistency:** angle between motor force vector (sum of `neuron_mods` × motor positions) and direction-to-nearest-plant. Track mean + variance over a sliding window of 600 frames. Low variance + consistent direction = spatial memory.
+- **Timing phase-lock:** cross-correlate each brain's motor firing pattern with the seed-release events of its nearest plant. Phase-lock value > 0.3 = temporal modeling.
+- **Anticipation index:** fraction of frames where motor force on food is directed toward a plant region *before* (not after) the next seed release. > 0.5 = anticipatory (planning), < 0.5 = reactive.
+- **Stockpiling rate:** count of frames where food is pushed toward a plant while local food metric > setpoint (brain is "satisfied" but still routing). Nonzero = multi-step strategy.
+- **Choke-point occupancy:** fraction of frames where brain position is in the 30° arc between nearest stomach and nearest plant. High = spatial strategy.
+
+### 15.5 Simulation sizing
+
+#### Timescale budget
+
+| Process | Frames | Notes |
+|---------|--------|-------|
+| Plant seed cycle | 60 | One full produce→release loop |
+| Stomach hunger cycle | ~500 | Full→empty at decay 0.002/frame |
+| Minimum cycles for timing detection | 10 seeds = 600 | Need ≥10 periods for reliable autocorrelation |
+| Brain learning convergence | 3000–10000 | Delta rule with lr=0.01 needs many presentations; food pattern must repeat ~50–150 times for weights to stabilize on a spatial/temporal correlation |
+| Strategy emergence (multi-step) | 5000–20000 | Requires the brain to have *already* learned basic foraging, then discover that stockpiling improves long-run utility. Slower than single-step learning. |
+| Memory consolidation (spatial) | 5000–15000 | Weights encoding "food appears at X" need the plant to be stationary long enough for the correlation to dominate noise. With 6 plants in a 500×500 world, each plant's food pattern is distinctive; ~100 seed cycles (6000 frames) should suffice. |
+| **Total run length** | **15000–30000** | 250–500 seed cycles. Long enough for all three capabilities to either emerge or demonstrably fail. |
+
+#### Spatial sizing
+
+| Parameter | Value | Justification |
+|-----------|-------|---------------|
+| World | **600 × 600** | Big enough for 4–6 plants to be spatially distinct (≥150 units apart), small enough that particle density stays high and interactions are frequent. A 1000×1000 world with the same plant count would have plants so far apart that a brain can't meaningfully "choose" between them within its sense radius. |
+| Matter particles | **10,000** (of which ~2,500 are food_color) | With `num_types = 7` and food as one color, ~1/7 of matter is food ≈ 1,430. Bump to ~2,500 food by making `food_color` a 2-color band or reducing `num_types` to 4 (→ 2,500 food). Enough that plants can sustain their capacity without starving the system. |
+| Plants | **5** | Distinct locations (corners + center), each with its own seed phase offset (stagger by 15 frames so releases aren't synchronized). Far enough apart (≥150 units) that a brain must *choose* which plant to service — this is what makes spatial memory meaningful. |
+| Stomachs | **8** | Enough forage pressure to create visible food depletion/accumulation dynamics. Spread across the world so different regions have different "food availability." |
+| Brains | **12** | Diversity: some will be near plants, some near stomachs, some in between. The choke-point strategy can only emerge if brains are free to position themselves (the §4.5 attract/repel force does this). 12 is enough for a few "winners" to stand out statistically. |
+| Sense neurons | **80** | Each brain captures up to 16 (`max_neurons_per_brain`). 80 total means ~5–6 brains can fully equip themselves. Food-targeting senses exist (local index % num_types == food_color) for roughly 1/7 of all senses ≈ 11 — enough that most brains own at least one. |
+| Motor neurons | **40** | Enough for spatially-directed pushing without being so many that the brain can't learn which ones matter. |
+
+#### Frame count & data volume
+
+- **Frames:** 20,000 (333 seconds of sim time at 60fps; ~500 seed cycles).
+- **Sampling interval:** 10 frames → 2,000 samples.
+- **Per-sample data (full mode):** ~10k particles × 11 floats × 4 bytes ≈ 440 KB raw → ~30–50 KB gzipped. Total: ~60–100 MB for the run. Manageable.
+- **Morphology mode alternative:** if file size is a concern, use morphology (density grid + specials) — drops per-particle positions but preserves spatial structure + all brain state. ~5× smaller.
+- **Wall time:** CPU (rayon, 8 cores), force pass dominates. With 10k particles + 20k total slots, ~5–10 ms/frame → 20k frames ≈ 100–200 s per run. Seven conditions × 3 seeds = 21 runs → ~30–70 min total. GPU backend would be ~5× faster.
+
+#### Recommended config block
+
+```json
+{
+  "sim_width": 600.0,
+  "sim_height": 600.0,
+  "num_particles": 10000,
+  "num_types": 4,
+  "food_color": 0,
+  "particle_size": 2.0,
+  "wall_mode": "Wrap",
+
+  "force_factor": 1.0,
+  "friction_factor": 0.3,
+  "repel": 1.0,
+  "magnetic_strength": 0.0,
+
+  "rules_option": 6,
+  "min_radius_range": [8, 16],
+  "max_radius_range": [24, 48],
+
+  "electrical_enabled": true,
+  "num_brains": 12,
+  "num_neurons": 40,
+  "num_sense_neurons": 80,
+  "urge_radius": 45.0,
+  "neuron_radius": 30.0,
+  "urge_force": 0.2,
+  "brain_gain": 1.5,
+  "brain_learn_rate": 0.01,
+  "capture_interval_frames": 600,
+  "cohesion": 0.6,
+  "max_neurons_per_brain": 16,
+  "sense_radius": 60.0,
+  "sense_cone_half_angle_deg": 35.0,
+  "sense_mode": 1,
+
+  "num_stomachs": 8,
+  "num_plants": 5,
+  "stomach_radius": 30.0,
+  "stomach_hunger_decay": 0.002,
+  "stomach_eat_cooldown": 30,
+  "stomach_food_range": 50.0,
+  "stomach_food_strength": 0.08,
+  "stomach_brain_radius": 40.0,
+  "stomach_attention_boost": 1.0,
+  "stomach_boost": 0.5,
+  "sense_boost": 0.3,
+
+  "plant_radius": 40.0,
+  "plant_food_capacity": 5.0,
+  "plant_seed_interval": 60,
+  "plant_friction_factor": 0.95,
+  "plant_food_range": 60.0,
+  "plant_food_strength": 0.05,
+
+  "brain_stomach_repel_range": 12.0,
+  "brain_stomach_attract_range": 55.0,
+  "brain_stomach_repel_strength": 0.30,
+  "brain_stomach_attract_strength": 0.06,
+
+  "plant_stomach_range": 25.0,
+  "plant_stomach_strength": 0.15,
+  "self_repel_range": 12.0,
+  "self_repel_strength": 0.15,
+
+  "frames": 20000,
+  "sampling_interval": 10,
+  "lifecycle_interval_frames": 30,
+  "cloning_enabled": true,
+  "num_clone_pool": 20,
+  "death_enabled": false
+}
+```
+
+Notes on this config:
+- `num_types = 4` → food_color=0 is 1/4 of matter = 2,500 food particles (plenty for the cycle).
+- `sense_mode = 1` (smell) → all senses report omnidirectional counts, which is better for
+  spatial memory (no heading requirement; a stationary brain can still "see" food appearing at
+  fixed offsets). Sight mode (0) would bias toward moving brains only.
+- `rules_option = 6` (rock-paper-scissors) → gives matter a directed flow structure so food
+  doesn't just clump uniformly; creates channels that make spatial strategy meaningful.
+- `death_enabled = false` → we want stable brains across the full run to observe learning
+  trajectories. (Enable death in a separate "evolution" experiment.)
+- Plant positions: use `position_option` or manually seed plants at fixed offsets
+  [(100,100), (500,100), (300,300), (100,500), (500,500)] with staggered initial
+  `drive_target` (seed timers) of [0, 15, 30, 45, 60] so releases are phase-offset.
+
+### 15.6 What "success" looks like
+
+A positive result on multi-step / strategy / memory would be:
+
+- **Condition A vs B:** In A, at least 2–3 brains show plant-direction consistency > 0.7 and
+timing phase-lock > 0.3. In B (no plants), these metrics drop to chance (~0). This confirms the
+  effect is plant-driven, not an artifact of the stomach attention signal alone.
+- **Condition A vs C:** In C (moving plants), direction consistency degrades over time
+  (correlation with *initial* plant position decays) but timing phase-lock persists (the seed
+cycle is still periodic even if the location drifts). This dissociation would be strong evidence
+  of *separate* spatial and temporal memory channels.
+- **Condition D (long interval):** Anticipation index > 0.6 — brains fire before release, not
+  after. With a 300-frame interval, the difference between anticipatory and reactive is unambiguous.
+- **Cross-condition stability:** The same brain (tracked by genome hash) that shows spatial memory
+  in condition A also shows it in condition D (different timing, same locations). This rules out
+  "the brain just happened to be near a plant" — it's tracking the *location*, not the food.

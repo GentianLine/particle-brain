@@ -2,8 +2,8 @@
 
 Deterministic 2D **particle life** + **evolving neural brains**, as an experiment harness for AI
 agents. A run is fully specified by a `Config` + a seed; the same pair always produces bit-identical
-data files. Headless by default (no GPU/display needed); an optional TGUI viewer sits behind the
-`viewer` feature.
+runs on the **GPU** (the default build) and writes data files headlessly; `--headless false`
+opens a separate live window that renders the run in real time on the GPU (no TGUI, no PNG).
 
 Built in Rust. See the project spec for the full design rationale.
 
@@ -12,11 +12,11 @@ Built in Rust. See the project spec for the full design rationale.
 ## Quick start
 
 ```bash
-cargo build --release                                  # headless; no viewer deps pulled
+cargo build --release                                  # default = gpu + live
 ./target/release/particle-brain run --seed 7 --frames 600 --out run_out
 # partial JSON config is fine (missing fields use defaults):
 ./target/release/particle-brain run --config configs/example.json --seed 42 \
-    --frames 1200 --mode morphology --screenshots --video 30
+    --frames 1200 --mode morphology
 ./target/release/particle-brain template > my_config.json   # print a full config template
 cargo test --release                                   # unit (determinism, force model) + integration (known-config -> expected-after-N-steps)
 ```
@@ -37,35 +37,34 @@ particle-brain run [OPTIONS]
   --out <DIR>              Output dir [default: run_out].
   --mode <full|morphology> Data capture mode [default: full].
   --verbose-every <N>      Progress line every N frames to stderr (0 = off) [default: 100].
-  --screenshots            Write a PNG per sampled frame to <out>/screenshots/.
-  --video [FPS]            Record MP4 via ffmpeg at FPS (default 30). `--video` alone -> 30.
   --headless <true|false>  Headless data-only run [default: true]. Pass `--headless false`
-                           to open a live window that renders the run in real time
-                           (needs `--features viewer`).
+                           to open a separate live window that renders the run in real time
+                           on the GPU.
 
 particle-brain template    Print the full default config as JSON.
 ```
 
 ### Live view (watch a run in real time)
 
-`run` is headless by default (data files only). Flip `--headless false` to open a window that
-steps the sim at 60 fps and renders each frame live — no video/ffmpeg, no data capture in this
-mode. Build once with the viewer feature:
+`run` is headless by default (data files only). Flip `--headless false` to open a **separate**
+window that advances in steady real time (~60 fps) and renders each frame live on the GPU (no key to hold) — no TGUI, no PNG
+encode, just the layered particle view. The default build already includes it:
 
 ```bash
-cargo build --release --features viewer
+cargo build --release
 ./target/release/particle-brain run --config configs/example.json --headless false
 ```
 
-The display is layered bottom-to-top so structure reads clearly:
-- **sense shadow** (bottom): off-black/grey dots under everything; depth scales with perception,
-  so the collective sense footprint reads as a dark shadow shaped by the senses.
-- **matter**: colored by an HSL palette over type.
-- **motor neurons** (above matter, below brains): clearly distinct from matter — a bright
-  near-white core with a halo ring in the target hue; radius **pulses** with firing (modulation).
-- **brains** (top): a gold hexagon for each alive brain.
+**Interaction:** mouse wheel = zoom about the cursor, drag = pan; close the window to stop.
 
-The same renderer powers `--screenshots` and `--video`, so those outputs show the same layered view.
+Data files are still written in this mode. The display is layered bottom-to-top so structure reads clearly:
+- **sense neurons** (bottom): a soft footprint tinted by the hue of the matter they sense, with
+  a golden center dot; opacity scales with perception so the collective sense footprint reads as
+  a colored shadow shaped by the senses.
+- **matter**: colored by an HSL palette over type.
+- **motor neurons** (above matter, below brains): clearly distinct from matter — a body in the
+  hue of the matter they drive, with a golden center dot; radius **pulses** with firing (modulation).
+- **brains** (top): a gold circle for each alive brain.
 
 ---
 
@@ -91,8 +90,6 @@ Every field has a default (see `src/config.rs`). Most useful knobs, grouped:
 - **manifest.json** - full config + seed + git hash + timestamp + software version + data mode.
 - **state_XXXXXX.pbz** - one gzipped binary per sampled frame (every sampling_interval frames).
 - **telemetry.csv** - per sampled frame: frame, matter_count, alive_brains, mean_speed, entropy, total_drive, clone_pool_left.
-- **screenshots/frame_XXXXXX.png** - only with --screenshots.
-- **video.mp4** - only with --video.
 
 ### .pbz binary layout (little-endian)
 
@@ -171,8 +168,8 @@ drift? -> type_to_idx -> brain.step (forward+metrics+learn) -> mutate_needs
 Modules: config . rng (ChaCha12 + hash/gauss3) . matrix (rules + piecewise-tent force) . particle
 (11xf32 layout + type bands) . spatial (counting-sort grid) . positions . physics (force pass +
 advance) . brain (net step, genome, capture, mutation) . lifecycle . experiments (drift/damage) . sim
-(orchestrator + state hash) . writer (manifest/pbz/csv) . render (RGBA + PNG) . video (ffmpeg pipe) .
-main (CLI).
+(orchestrator + state hash) . writer (manifest/pbz/csv) . gpu (compute kernels + GPU render pass
++ live window) . main (CLI).
 
 ---
 
@@ -192,8 +189,8 @@ Each starts from a fully-specified config and asserts the state after N steps:
 - `four_corner_square_preserves_90deg_symmetry` - identical central-force square stays 90-degree rotationally symmetric over 20 steps (and actually shrinks).
 - `full_pipeline_golden_hash_30_frames` - exact FNV-1a state hash after 30 frames of a brain-active config; a regression lock on the whole deterministic pipeline.
 | M2 | Data output (full + morphology, gzip, manifest, telemetry CSV) + analysis helper | done | inspect `<out>/manifest.json`, `state_*.pbz`, `telemetry.csv`; `python3 scripts/analyze.py <out>` parses + plots |
-| M3 | Video/screenshot (ffmpeg pipe; PNG) | done | `run --screenshots --video 30` -> `screenshots/*.png` + valid `video.mp4` (`ffprobe`) |
-| M4 | TGUI viewer behind `viewer` feature | not started | `cargo run --features viewer`; live canvas + transport/controls; reuse `render::render_rgba` |
+| M3 | (dropped) PNG screenshots + ffmpeg video | n/a | replaced by the GPU render pass; regenerate videos from telemetry later |
+| M4 | Live real-time window (winit + wgpu, no TGUI) | done | `run --headless false` opens a separate GPU window; render verified headlessly (`gpu_render_offscreen_shows_particles`) |
 | M5 | Polish: CLI ergonomics, presets, README agent workflow | partial (README done) | add named presets in `configs/`; see agent loop below |
 
 ### Suggested agent experiment loop

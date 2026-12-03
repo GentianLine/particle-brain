@@ -10,10 +10,12 @@ pub mod lifecycle;
 pub mod matrix;
 pub mod particle;
 pub mod physics;
+pub mod png;
 pub mod positions;
 pub mod rng;
 pub mod sim;
 pub mod spatial;
+pub mod stomach_plant;
 pub mod writer;
 
 #[cfg(feature = "gpu")]

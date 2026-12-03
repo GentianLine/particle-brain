@@ -376,13 +376,17 @@ pub fn advance(
     magnetic_strength: f32,
     wall: crate::config::WallMode,
     particle_size: f32,
+    stomach_plant: &crate::stomach_plant::StomachPlantState,
 ) {
     let width = grid.sim_width;
     let height = grid.sim_height;
 
     for p in particles.iter_mut() {
-        p.vx *= friction;
-        p.vy *= friction;
+        // Plant particles get quasi-static friction (high retention factor).
+        let is_plant = stomach_plant.is_plant(p.type_u32());
+        let eff_friction = if is_plant { stomach_plant.plant_friction } else { friction };
+        p.vx *= eff_friction;
+        p.vy *= eff_friction;
 
         // Global Lorentz field (matter only), symmetric using pre-update velocities.
         if magnetic_strength != 0.0 && p.type_u32() < bands.num_types {

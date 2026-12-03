@@ -145,6 +145,7 @@ impl BrainLayer {
         bands: &TypeBands,
         frame: u64,
         disrupt: bool,
+        stomach_attention: Option<&[f32]>,
     ) {
         let num_sense = cfg.num_sense_neurons as usize;
         let num_motor = cfg.num_neurons as usize;
@@ -181,6 +182,20 @@ impl BrainLayer {
                 let si = type_to_idx.get(stype as usize).copied().unwrap_or(-1);
                 if si >= 0 {
                     x[j] = particles[si as usize].signal;
+                }
+            }
+
+            // ---- Stomach attention boost on food-color senses ----------------------
+            if let Some(attn) = stomach_attention {
+                let b_att = attn.get(b).copied().unwrap_or(0.0);
+                if b_att > 0.001 {
+                    for (j, &sl) in sense_list.iter().enumerate() {
+                        // Sense local index sl targets color (sl % num_types).
+                        let target_color = (sl as u32) % cfg.num_types;
+                        if target_color == cfg.food_color {
+                            x[j] *= 1.0 + b_att;
+                        }
+                    }
                 }
             }
 

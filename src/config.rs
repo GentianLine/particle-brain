@@ -40,6 +40,11 @@ pub struct Config {
 
     // ---- Force model ------------------------------------------------------------
     pub force_factor: f32,
+    /// Scales ONLY the matter<->matter rule block of the interaction matrix (the body's
+    /// autonomous dynamics / morphism engine). 1.0 = current behavior; 0.0 = perfect-puppet
+    /// mode: autonomy off, but brain motor-actuation "strings" still active because they
+    /// read `neuronMods`, not the matrix.
+    pub matter_rule_scale: f32,
     pub friction_factor: f32,
     pub repel: f32,
     /// Global Lorentz field strength (0 = off). Each matter species has a derived charge.
@@ -130,6 +135,42 @@ pub struct Config {
     pub murder_radius: f32,
     pub murder_power_margin: f32,
 
+    // ---- Stomachs & Plants (metabolic cycle) ------------------------------------
+    // See docs/stomachs-and-plants.md for the full design.
+    pub stomachs_enabled: bool,
+    pub num_stomachs: u32,
+    pub num_plants: u32,
+    /// Which matter color is "food" (0..num_types-1).
+    pub food_color: u32,
+    // Stomach params:
+    pub stomach_radius: f32,            // eat range; default 30.0
+    pub stomach_hunger_threshold: f32,  // min hunger to eat; default 0.3
+    pub stomach_hunger_decay: f32,      // per-frame decay; default 0.002
+    pub stomach_eat_cooldown: u32,      // frames between eats; default 30
+    pub stomach_food_range: f32,        // force range; default 50.0
+    pub stomach_food_strength: f32,     // force strength; default 0.08
+    pub stomach_brain_radius: f32,      // adjacency range for brain effects; default 40.0
+    pub stomach_boost: f32,             // motor gain boost fraction; default 0.5
+    pub sense_boost: f32,               // sense sensitivity boost fraction; default 0.3
+    pub stomach_attention_boost: f32,   // food-sense amplification multiplier; default 1.0
+    // Plant params:
+    pub plant_radius: f32,              // absorb/release range; default 40.0
+    pub plant_food_capacity: f32,       // max stored food; default 5.0
+    pub plant_seed_interval: u32,       // frames between seed releases; default 60
+    pub plant_friction_factor: f32,     // per-frame velocity retention; default 0.95
+    pub plant_food_range: f32,          // force range for food attraction; default 60.0
+    pub plant_food_strength: f32,       // force strength; default 0.05
+    // Brain ↔ Stomach force:
+    pub brain_stomach_repel_range: f32,      // short-range repel; default 12.0
+    pub brain_stomach_attract_range: f32,    // attract band outer edge; default 55.0
+    pub brain_stomach_repel_strength: f32,   // peak repulsive force at dist→0; default 0.30
+    pub brain_stomach_attract_strength: f32, // peak attractive (sin bump); default 0.06
+    // Shared:
+    pub plant_stomach_range: f32,       // repulsion range; default 25.0
+    pub plant_stomach_strength: f32,    // repulsion strength; default 0.15
+    pub self_repel_range: f32,          // same-category repel range; default 12.0
+    pub self_repel_strength: f32,       // same-category repel strength; default 0.15
+
     // ---- Run control ------------------------------------------------------------
     /// Random seed. `None` => pick one at runtime (non-reproducible).
     #[serde(default)]
@@ -174,6 +215,7 @@ impl Default for Config {
             cell_subdivisions: 2,
 
             force_factor: 1.0,
+            matter_rule_scale: 1.0,
             friction_factor: 0.3,
             repel: 1.0,
             magnetic_strength: 0.0,
@@ -236,6 +278,36 @@ impl Default for Config {
             murder_radius: 16.0,
             murder_power_margin: 0.5,
 
+            // Stomachs & Plants (disabled by default; enable via config JSON or CLI).
+            stomachs_enabled: false,
+            num_stomachs: 8,
+            num_plants: 6,
+            food_color: 0,
+            stomach_radius: 30.0,
+            stomach_hunger_threshold: 0.3,
+            stomach_hunger_decay: 0.002,
+            stomach_eat_cooldown: 30,
+            stomach_food_range: 50.0,
+            stomach_food_strength: 0.08,
+            stomach_brain_radius: 40.0,
+            stomach_boost: 0.5,
+            sense_boost: 0.3,
+            stomach_attention_boost: 1.0,
+            plant_radius: 40.0,
+            plant_food_capacity: 5.0,
+            plant_seed_interval: 60,
+            plant_friction_factor: 0.95,
+            plant_food_range: 60.0,
+            plant_food_strength: 0.05,
+            brain_stomach_repel_range: 12.0,
+            brain_stomach_attract_range: 55.0,
+            brain_stomach_repel_strength: 0.30,
+            brain_stomach_attract_strength: 0.06,
+            plant_stomach_range: 25.0,
+            plant_stomach_strength: 0.15,
+            self_repel_range: 12.0,
+            self_repel_strength: 0.15,
+
             seed: None,
             frames: default_frames(),
             dt: default_dt(),
@@ -246,12 +318,18 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Total particle count = matter + brains + motor neurons + sense neurons + clone pool.
+    /// Total particle count = matter + brains + motor neurons + sense neurons + clone pool
+    /// + stomachs + plants (when enabled).
     pub fn total_particles(&self) -> u32 {
-        self.num_particles
+        let base = self.num_particles
             .saturating_add(self.num_brains)
             .saturating_add(self.num_neurons)
             .saturating_add(self.num_sense_neurons)
-            .saturating_add(self.num_clone_pool)
+            .saturating_add(self.num_clone_pool);
+        if self.stomachs_enabled {
+            base.saturating_add(self.num_stomachs).saturating_add(self.num_plants)
+        } else {
+            base
+        }
     }
 }

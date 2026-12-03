@@ -8,11 +8,13 @@
 //!   5. experiments::maybe_damage       (update motor health)
 //!   6. spatial build_grid
 //!   7. physics compute_forces          (writes scratch velocities + sense/motor signals)
+//!   7b. stomach_plant compute_metabolic_forces (adds to scratch velocities)
 //!   8. copy scratch -> particles
 //!   9. physics advance                 (friction, global mag field, integrate, walls)
-//!  10. brain.capture                   (if due)
-//!  11. lifecycle.tick                  (if due)
-//!  12. sample data + telemetry         (if due)
+//!  10. stomach_plant eat_and_seed      (metabolic pass)
+//!  11. brain.capture                   (if due)
+//!  12. lifecycle.tick                  (if due)
+//!  13. sample data + telemetry         (if due)
 
 use crate::brain::BrainLayer;
 use crate::config::Config;
@@ -24,6 +26,7 @@ use crate::physics::{advance, compute_forces, Electrical};
 use crate::positions::fill_positions;
 use crate::rng::Rng;
 use crate::spatial::{build_grid, Grid};
+use crate::stomach_plant::{self, StomachPlantState};
 
 pub struct Sim {
     pub cfg: Config,
@@ -52,6 +55,8 @@ pub struct Sim {
     /// Precomputed `pow(1 - friction_factor, dt*60)` applied to velocity each step.
     pub friction: f32,
     pub seed: u64,
+    /// Metabolic system state (stomachs + plants). Empty when disabled.
+    pub stomach_plant: StomachPlantState,
 }
 
 impl Sim {
@@ -68,13 +73,24 @@ impl Sim {
         };
 
         // Interaction matrix (rules + radii).
-        let matrix = InteractionMatrix::build(
+        let mut matrix = InteractionMatrix::build(
             cfg.num_types,
             cfg.rules_option,
             cfg.min_radius_range,
             cfg.max_radius_range,
             &mut rng,
         );
+        // Perfect-puppet mode: scale ONLY the matter<->matter rule block (the body's autonomous
+        // dynamics / morphism engine). Brain row + neuron/sense row stay intact, and motor
+        // actuation (neuronMods) is untouched, so the brain can still drive a gapless body.
+        if (cfg.matter_rule_scale - 1.0).abs() > 1e-9 {
+            let nt = cfg.num_types as usize;
+            for a in 0..nt {
+                for b in 0..nt {
+                    matrix.rule[a * matrix.m as usize + b] *= cfg.matter_rule_scale;
+                }
+            }
+        }
 
         // Particles: matter, then brains, motor neurons, sense neurons, clone pool.
         let total = cfg.total_particles() as usize;
@@ -98,14 +114,63 @@ impl Sim {
             let i = (cfg.total_particles() - cfg.num_clone_pool) as usize + c;
             particles[i].particle_type = bands.dormant_type() as f32;
         }
+
+        // Stomachs & plants initialization.
+        if cfg.stomachs_enabled {
+            let stomach_start = (cfg.num_particles + cfg.num_brains + cfg.num_neurons + cfg.num_sense_neurons) as usize;
+            for i in 0..cfg.num_stomachs as usize {
+                let idx = stomach_start + i;
+                particles[idx].particle_type = (bands.dormant_type() + 1 + i as u32) as f32;
+                particles[idx].control = 0.5; // initial hunger
+            }
+            for i in 0..cfg.num_plants as usize {
+                let idx = stomach_start + cfg.num_stomachs as usize + i;
+                particles[idx].particle_type = (bands.dormant_type() + 1 + cfg.num_stomachs + i as u32) as f32;
+            }
+        }
+
         // Initial positions for every particle (specials get placed too, then cohesion clusters).
         fill_positions(cfg.position_option, &mut particles, cfg.sim_width, cfg.sim_height, &mut rng);
 
+        // Override plant positions with fixed locations (corners + center for up to 5).
+        if cfg.stomachs_enabled {
+            let stomach_start = (cfg.num_particles + cfg.num_brains + cfg.num_neurons + cfg.num_sense_neurons) as usize;
+            let w = cfg.sim_width;
+            let h = cfg.sim_height;
+            let plant_positions: [(f32, f32); 5] = [
+                (w * 0.15, h * 0.15),
+                (w * 0.85, h * 0.15),
+                (w * 0.50, h * 0.50),
+                (w * 0.15, h * 0.85),
+                (w * 0.85, h * 0.85),
+            ];
+            for i in 0..cfg.num_plants as usize {
+                let idx = stomach_start + cfg.num_stomachs as usize + i;
+                if i < plant_positions.len() {
+                    particles[idx].x = plant_positions[i].0;
+                    particles[idx].y = plant_positions[i].1;
+                } else {
+                    // Extra plants (beyond 5): place in a ring.
+                    let ang = (i as f32) * std::f32::consts::TAU / cfg.num_plants as f32;
+                    particles[idx].x = w * 0.5 + w * 0.3 * ang.cos();
+                    particles[idx].y = h * 0.5 + h * 0.3 * ang.sin();
+                }
+            }
+        }
+
         // Grid: cellSize = ceil(effMaxRadius / subdivisions), sub = subdivisions.
         let max_matrix_radius = matrix.max_r.iter().cloned().fold(0.0f32, f32::max);
-        let eff_max_radius = max_matrix_radius
+        let mut eff_max_radius = max_matrix_radius
             .max(cfg.urge_radius)
             .max(if cfg.electrical_enabled { cfg.sense_radius } else { 0.0 });
+        // Include metabolic force ranges.
+        if cfg.stomachs_enabled {
+            eff_max_radius = eff_max_radius
+                .max(cfg.stomach_food_range)
+                .max(cfg.plant_food_range)
+                .max(cfg.plant_stomach_range)
+                .max(cfg.brain_stomach_attract_range);
+        }
         let sub = cfg.cell_subdivisions.max(1);
         let cell_size = (eff_max_radius / sub as f32).ceil().max(1.0);
         let grid = Grid::new(cfg.sim_width, cfg.sim_height, cell_size, cfg.wall_mode, eff_max_radius)
@@ -113,6 +178,10 @@ impl Sim {
 
         let brain = BrainLayer::new(&cfg, &bands, &mut rng);
         let num_slots = brain.num_slots;
+
+        // Metabolic state.
+        let mut stomach_plant = StomachPlantState::new(&cfg);
+        stomach_plant.set_type_bounds(&bands, &cfg);
 
         Sim {
             friction: (1.0 - cfg.friction_factor).max(0.0).powf(cfg.dt * 60.0),
@@ -134,6 +203,7 @@ impl Sim {
             brain,
             rng,
             cfg,
+            stomach_plant,
         }
     }
 
@@ -179,7 +249,17 @@ impl Sim {
         let tmap = self.build_type_to_idx();
         // 3. brain step (forward + metrics + learning) [+ C7 disruption noise into neuron_mods]
         let disrupt = experiments::maybe_disrupt(self.frame, cfg, &mut self.disruption_left, &mut self.rng);
-        self.brain.step(&mut self.particles, &tmap, cfg, &self.bands, self.frame, disrupt);
+        // Compute stomach attention boost per brain (empty when disabled).
+        let attention;
+        let attention_opt: Option<&[f32]> = if self.stomach_plant.enabled() {
+            attention = stomach_plant::brain_adjacency_effects(
+                &self.particles, &self.bands, cfg, &self.stomach_plant,
+            );
+            Some(&attention.iter().map(|t| t.0).collect::<Vec<f32>>())
+        } else {
+            None
+        };
+        self.brain.step(&mut self.particles, &tmap, cfg, &self.bands, self.frame, disrupt, attention_opt);
         // 4. mutate needs
         self.brain.mutate_needs(self.frame);
         // 5. damage
@@ -224,9 +304,32 @@ impl Sim {
             cfg.repel,
             cfg.magnetic_strength,
         );
+        // 7b. Metabolic forces (stomach/plant/food) - add to scratch velocities.
+        if self.stomach_plant.enabled() {
+            let n = self.particles.len();
+            let mut mfx = vec![0.0f32; n];
+            let mut mfy = vec![0.0f32; n];
+            stomach_plant::compute_metabolic_forces(
+                &self.particles,
+                &binned,
+                &self.grid,
+                &self.bands,
+                cfg,
+                &self.stomach_plant,
+                &mut mfx,
+                &mut mfy,
+            );
+            let dt60 = cfg.dt * 60.0;
+            for i in 0..n {
+                if mfx[i] != 0.0 || mfy[i] != 0.0 {
+                    self.scratch[i].vx += mfx[i] * cfg.force_factor * dt60;
+                    self.scratch[i].vy += mfy[i] * cfg.force_factor * dt60;
+                }
+            }
+        }
         // 8. copy scratch -> particles
         self.particles.copy_from_slice(&self.scratch);
-        // 9. advance
+        // 9. advance (with plant friction override)
         advance(
             &mut self.particles,
             &self.grid,
@@ -236,17 +339,28 @@ impl Sim {
             cfg.magnetic_strength,
             cfg.wall_mode,
             cfg.particle_size,
+            &self.stomach_plant,
         );
-        // 10. capture
+        // 10. Metabolic pass (eat + seed)
+        if self.stomach_plant.enabled() {
+            stomach_plant::eat_and_seed(
+                &mut self.particles,
+                &self.bands,
+                cfg,
+                &mut self.stomach_plant,
+                &mut self.rng,
+            );
+        }
+        // 11. capture
         if cfg.capture_interval_frames > 0 && self.frame % (cfg.capture_interval_frames as u64) == 0 {
             let tmap = self.build_type_to_idx();
             self.brain.capture(&self.particles, &tmap, cfg, &self.bands);
         }
-        // 11. lifecycle
+        // 12. lifecycle
         if cfg.lifecycle_interval_frames > 0 && self.frame % (cfg.lifecycle_interval_frames as u64) == 0 {
             self.lifecycle.tick(&mut self.particles, &mut self.brain, &self.bands, cfg, &mut self.rng);
         }
-        // 12. advance frame counter
+        // 13. advance frame counter
         self.frame += 1;
     }
 
@@ -277,7 +391,7 @@ impl Sim {
         self.particles.iter().filter(|p| self.bands.cat(p.type_u32()) == Category::Matter).count() as u32
     }
 
-    /// Deterministic FNV-1a hash over the full state (particles + genome + owners).
+    /// Deterministic FNV-1a hash over the full state (particles + genome + owners + metabolic).
     pub fn state_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let fnv = |h: &mut u64, b: u8| {
@@ -303,6 +417,24 @@ impl Sim {
         for o in &self.brain.owners {
             for byte in o.to_le_bytes() {
                 fnv(&mut h, byte);
+            }
+        }
+        // Metabolic state (eaten flags + hunger/plant stored).
+        if self.stomach_plant.enabled() {
+            for v in &self.stomach_plant.eaten {
+                for byte in v.to_bits().to_le_bytes() {
+                    fnv(&mut h, byte);
+                }
+            }
+            for v in &self.stomach_plant.hunger {
+                for byte in v.to_bits().to_le_bytes() {
+                    fnv(&mut h, byte);
+                }
+            }
+            for v in &self.stomach_plant.plant_stored {
+                for byte in v.to_bits().to_le_bytes() {
+                    fnv(&mut h, byte);
+                }
             }
         }
         h
@@ -375,5 +507,35 @@ mod tests {
         assert!(mat.force(0, 1, 5.0, 1.0) < 0.0, "inside minR -> repulsive (<0)");
         let mid = mat.force(0, 1, 20.0, 1.0);
         assert!(mid > 0.0, "at the midpoint of the attract band -> positive");
+    }
+
+    /// Metabolic determinism: same config + seed with stomachs enabled -> same hash.
+    #[test]
+    fn determinism_metabolic_same_seed() {
+        let mut c = fast_cfg(42);
+        c.stomachs_enabled = true;
+        c.num_stomachs = 3;
+        c.num_plants = 2;
+        c.food_color = 0;
+        let mut a = Sim::new(c.clone());
+        let mut b = Sim::new(c.clone());
+        for _ in 0..100 {
+            a.step();
+            b.step();
+        }
+        assert_eq!(a.state_hash(), b.state_hash(), "metabolic sim must be deterministic");
+    }
+
+    /// Metabolic disabled: no effect on existing behavior.
+    #[test]
+    fn metabolic_disabled_no_effect() {
+        let c = fast_cfg(42);
+        // stomachs_enabled is false by default, so this just verifies the standard path works.
+        let mut a = Sim::new(c.clone());
+        for _ in 0..30 {
+            a.step();
+        }
+        // Should have some matter particles still alive.
+        assert!(a.matter_count() > 0);
     }
 }

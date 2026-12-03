@@ -173,6 +173,35 @@ impl DataWriter {
         push_f32(&mut buf, sim.disrupt_log);
         push_f32(&mut buf, sim.blockage_log);
 
+        // Metabolic state block (stomachs + plants). Present when stomachs_enabled.
+        if sim.stomach_plant.enabled() {
+            let nsp = (sim.cfg.num_stomachs + sim.cfg.num_plants) as u32;
+            push_u32(&mut buf, nsp);
+            // Per-stomach: hunger, 0, eat_cooldown, 0 (4 floats each)
+            for s in 0..sim.cfg.num_stomachs as usize {
+                push_f32(&mut buf, sim.stomach_plant.hunger[s]);
+                push_f32(&mut buf, 0.0); // reserved
+                push_f32(&mut buf, sim.stomach_plant.eat_cooldown[s] as f32);
+                push_f32(&mut buf, 0.0); // reserved
+            }
+            // Per-plant: stored, signal, seed_timer, 0 (4 floats each)
+            for p in 0..sim.cfg.num_plants as usize {
+                push_f32(&mut buf, sim.stomach_plant.plant_stored[p]);
+                push_f32(&mut buf, 0.0); // signal (stored/capacity computed at read time)
+                push_f32(&mut buf, sim.stomach_plant.seed_timer[p] as f32);
+                push_f32(&mut buf, 0.0); // reserved
+            }
+            // Eaten flags for all matter particles.
+            let eaten_len = sim.cfg.num_particles;
+            push_u32(&mut buf, eaten_len);
+            for &e in &sim.stomach_plant.eaten {
+                push_f32(&mut buf, e);
+            }
+        } else {
+            // Write a zero marker so the Python parser can detect absence.
+            push_u32(&mut buf, 0);
+        }
+
         // gzip to state_XXXXXX.pbz
         let path = self.dir.join(format!("state_{:06}.pbz", self.sample_idx));
         let f = File::create(&path)?;

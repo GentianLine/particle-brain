@@ -1641,6 +1641,7 @@ mod tests {
             cfg.magnetic_strength,
             cfg.wall_mode,
             cfg.particle_size,
+            &sim.stomach_plant,
         );
     }
 
